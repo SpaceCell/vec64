@@ -190,3 +190,52 @@ fn empty_vectors_are_aligned_for_every_type() {
     assert_eq!((c.0.len(), c.0.capacity()), (0, 0));
     assert!(c.0.as_ptr().is_aligned() && c.0.as_slice().is_empty());
 }
+
+#[test]
+fn vectors_can_add_their_own_elements() {
+    fn check<T: Copy + PartialEq + Debug>(item: impl Fn(usize) -> T) {
+        let size = size_of::<T>();
+        for len in 1..12 {
+            for index in 0..len {
+                // Exact capacity, which reallocates while the source is in the old memory.
+                let new = || Caller((0..len).map(&item).collect::<Vec64<T>>());
+                let expected: Vec<T> = (0..len).map(&item).collect();
+                // SAFETY: `source` refers to an element of the vector, and `size` matches `T`.
+                unsafe {
+                    let mut c = new();
+                    let source = c.0.as_ptr().add(index).cast::<u8>();
+                    assert!(vec64_push(c.vec(), source, size));
+                    assert_eq!(c.0[..], [&expected[..], &[item(index)]].concat());
+
+                    let mut c = new();
+                    assert!(vec64_extend(c.vec(), c.0.as_ptr().cast(), len, size));
+                    assert_eq!(c.0[..], [&expected[..], &expected[..]].concat());
+
+                    let mut c = new();
+                    let source = c.0.as_ptr().add(index).cast::<u8>();
+                    assert!(vec64_resize(c.vec(), len + 3, source, size));
+                    assert_eq!(c.0[..], [&expected[..], &[item(index); 3]].concat());
+
+                    for position in 0..=len {
+                        for spare in [0, 5] {
+                            let mut c = new();
+                            c.0.reserve(spare);
+                            let source = c.0.as_ptr().add(index).cast::<u8>();
+                            assert!(vec64_insert(c.vec(), position, source, size));
+                            let mut inserted = expected.clone();
+                            inserted.insert(position, item(index));
+                            assert_eq!(c.0, inserted[..]);
+                        }
+                    }
+
+                    let mut c = new();
+                    assert!(!vec64_append(c.vec(), c.vec(), size));
+                    assert_eq!(c.0, expected[..]);
+                }
+            }
+        }
+    }
+    check(|i| i as u8);
+    check(|i| i as f64);
+    check(|i| [i as u32; 3]);
+}

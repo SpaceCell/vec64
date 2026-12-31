@@ -31,13 +31,14 @@ cc -std=c99 -Wall -Wextra -Werror -I ../../include -o "$BUILD/c_program" c/main.
 "$BUILD/c_program"
 
 if "$PYTHON" -m numpy.f2py -v >/dev/null 2>&1; then
-    "$PYTHON" python/main.py "$FILE"
+    PRICES_LIBRARY="$FILE" "$PYTHON" python/main.py
+    PRICES_LIBRARY="$FILE" "$PYTHON" -m unittest discover --quiet --start-directory python
 else
     echo "Python: skipped, as NumPy is not installed"
 fi
 
 if command -v go >/dev/null; then
-    (cd go && CGO_LDFLAGS="-L$LIB" go run .)
+    (cd go && CGO_LDFLAGS="-L$LIB" go run . && CGO_LDFLAGS="-L$LIB" go test ./prices)
 else
     echo "Go: skipped, as it is not installed"
 fi

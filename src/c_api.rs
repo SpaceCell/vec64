@@ -18,11 +18,12 @@
 //! - pointers to valid vectors, with the size of their elements as `element_size`.
 //! - elements that do not own other memory, and that do not require an alignment above 64
 //!   bytes.
-//! - pointers to elements that are valid for the number of elements read or written, and
-//!   do not refer to the memory of the vector.
+//! - pointers to elements that are valid for the number of elements read or written. Values
+//!   to add can come from the same vector, and removed values cannot be written to it.
 
-use std::mem::ManuallyDrop;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr;
+use std::slice;
 
 use crate::Vec64;
 use crate::alloc64::ALIGN_64;
@@ -72,6 +73,29 @@ unsafe fn set_capacity(vec: *mut Vec64<u8>, capacity: usize, element_size: usize
 unsafe fn element(vec: *mut Vec64<u8>, index: usize, element_size: usize) -> *mut u8 {
     // SAFETY: upheld by the caller.
     unsafe { (*vec).as_mut_ptr().add(index * element_size) }
+}
+
+/// Reserves space for `additional` elements that are read from `source`.
+///
+/// Returns the address to read from, which changes when `source` refers to elements of
+/// `vec` and the vector reallocates. Returns `None` if the space is not available.
+///
+/// # Safety
+/// See the module documentation.
+unsafe fn reserve_for(
+    vec: *mut Vec64<u8>,
+    additional: usize,
+    source: *const u8,
+    element_size: usize,
+) -> Option<*const u8> {
+    // SAFETY: upheld by the caller. The offset is only used within the allocation, which
+    // retains its contents when it grows.
+    unsafe {
+        let offset = source.addr().wrapping_sub((*vec).as_ptr().addr());
+        let within = offset < (*vec).len() * element_size;
+        let reserved = vec64_reserve(vec, additional, element_size);
+        reserved.then(|| if within { (*vec).as_ptr().add(offset) } else { source })
+    }
 }
 
 /// Reserves space for at least `additional` more elements, with amortised growth.
@@ -144,9 +168,9 @@ pub unsafe extern "C" fn vec64_extend(
 ) -> bool {
     // SAFETY: upheld by the caller, and the space is reserved first.
     unsafe {
-        if !vec64_reserve(vec, count, element_size) {
+        let Some(elements) = reserve_for(vec, count, elements, element_size) else {
             return false;
-        }
+        };
         let len = (*vec).len();
         if count > 0 {
             let target = element(vec, len, element_size);
@@ -197,16 +221,16 @@ pub unsafe extern "C" fn vec64_insert(
     value: *const u8,
     element_size: usize,
 ) -> bool {
-    // SAFETY: upheld by the caller. The position is checked, and the space is reserved.
+    // SAFETY: upheld by the caller. The position is checked, and the rotated bytes are
+    // the elements from `index` onwards.
     unsafe {
         let len = (*vec).len();
-        if index > len || !vec64_reserve(vec, 1, element_size) {
+        if index > len || !vec64_push(vec, value, element_size) {
             return false;
         }
-        let target = element(vec, index, element_size);
-        target.copy_to(target.add(element_size), (len - index) * element_size);
-        target.copy_from_nonoverlapping(value, element_size);
-        (*vec).set_len(len + 1);
+        let moved = element(vec, index, element_size);
+        let size = (len + 1 - index) * element_size;
+        slice::from_raw_parts_mut(moved.cast::<MaybeUninit<u8>>(), size).rotate_right(element_size);
     }
     true
 }
@@ -284,9 +308,9 @@ pub unsafe extern "C" fn vec64_resize(
     unsafe {
         let old_len = (*vec).len();
         if len > old_len {
-            if !vec64_reserve(vec, len - old_len, element_size) {
+            let Some(value) = reserve_for(vec, len - old_len, value, element_size) else {
                 return false;
-            }
+            };
             for index in old_len..len {
                 element(vec, index, element_size).copy_from_nonoverlapping(value, element_size);
             }
@@ -297,18 +321,21 @@ pub unsafe extern "C" fn vec64_resize(
 }
 
 /// Moves all elements of `other` to the end of `vec`, leaving `other` empty with its
-/// capacity unchanged.
+/// capacity unchanged. Returns `false` if both are the same vector.
 ///
 /// # Safety
-/// See the [module documentation](self). `vec` and `other` must be separate vectors.
+/// See the [module documentation](self).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vec64_append(
     vec: *mut Vec64<u8>,
     other: *mut Vec64<u8>,
     element_size: usize,
 ) -> bool {
-    // SAFETY: upheld by the caller.
+    // SAFETY: upheld by the caller, and the vectors are separate.
     unsafe {
+        if ptr::eq(vec, other) {
+            return false;
+        }
         let appended = vec64_extend(vec, (*other).as_ptr(), (*other).len(), element_size);
         if appended {
             (*other).set_len(0);

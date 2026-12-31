@@ -21,8 +21,10 @@ typedef struct {
  * Pass the size of the element type as `element_size`, for example sizeof(double).
  *
  * The bool functions return false when memory is unavailable or a position is out of
- * range, and leave the vector unchanged. Pointers to values and elements must not refer
- * to the vector being changed.
+ * range, and leave the vector unchanged.
+ *
+ * Values to add can come from the same vector. The outputs of vec64_clone and
+ * vec64_split_off must be uninitialised or empty, as their contents are not freed.
  */
 
 /* Creating and freeing */
