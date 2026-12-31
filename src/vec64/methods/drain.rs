@@ -12,24 +12,26 @@ use std::mem;
 use std::ops::Range;
 use std::ptr::{self, NonNull};
 
-use crate::vec64::{IntoIter, Vec64};
+use crate::Vec64Alloc;
+use crate::vec64::IntoIter;
+use crate::vec64::cvec::{CVec, CVecAlloc};
 
-/// Iterator over the elements removed by [`Vec64::drain`].
+/// Iterator over the elements removed by [`CVec::drain`].
 ///
-/// This alias exposes `std::vec::IntoIter<T, TailGuard<'a, T>>` on stable Rust.
+/// This alias exposes `std::vec::IntoIter<T, TailGuard<'a, T, A>>` on stable Rust.
 ///
 /// Dropping the iterator removes any elements that were not yielded and moves
 /// the tail into place.
-pub type Drain<'a, T> = <Vec<T, TailGuard<'a, T>> as IntoIterator>::IntoIter;
+pub type Drain<'a, T, A = Vec64Alloc> = <Vec<T, TailGuard<'a, T, A>> as IntoIterator>::IntoIter;
 
 /// Restores the source vector when a [`Drain`] is dropped.
 ///
 /// The iterator stores this guard as its allocator so that tail restoration
 /// runs after the remaining drained elements are dropped. The source vector
 /// retains ownership of the allocation.
-pub struct TailGuard<'a, T> {
+pub struct TailGuard<'a, T, A: CVecAlloc = Vec64Alloc> {
     /// Source vector, with its length set to the start of the drained range.
-    vec: NonNull<Vec64<T>>,
+    vec: NonNull<CVec<T, A>>,
     /// Index of the tail to preserve.
     tail_start: usize,
     /// Length of the tail.
@@ -39,14 +41,14 @@ pub struct TailGuard<'a, T> {
 
 // SAFETY: the guard has exclusive access to the source vector for `'a`, and
 // sending it moves access to the elements in the tail.
-unsafe impl<T: Send> Send for TailGuard<'_, T> {}
+unsafe impl<T: Send, A: CVecAlloc> Send for TailGuard<'_, T, A> {}
 // SAFETY: `&TailGuard` provides no access to the source vector.
-unsafe impl<T: Sync> Sync for TailGuard<'_, T> {}
+unsafe impl<T: Sync, A: CVecAlloc> Sync for TailGuard<'_, T, A> {}
 
 // SAFETY: `allocate` never succeeds, and the block from the equivalent
 // `DrainedRange` stays valid until the guard is dropped, as the guard has
 // exclusive access to the source vector. No method unwinds, including `drop`.
-unsafe impl<T> Allocator for TailGuard<'_, T> {
+unsafe impl<T, A: CVecAlloc> Allocator for TailGuard<'_, T, A> {
     #[inline]
     fn allocate(&self, _layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         Err(AllocError)
@@ -56,7 +58,7 @@ unsafe impl<T> Allocator for TailGuard<'_, T> {
     unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
 }
 
-impl<T> Drop for TailGuard<'_, T> {
+impl<T, A: CVecAlloc> Drop for TailGuard<'_, T, A> {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: the source vector is exclusively borrowed for `'a`. The tail is
@@ -106,7 +108,10 @@ unsafe impl Allocator for DrainedRange<'_> {
 
 /// Starts draining `range`, which must be within the bounds of `vec`.
 #[inline]
-pub(super) fn drain_range<T>(vec: &mut Vec64<T>, range: Range<usize>) -> Drain<'_, T> {
+pub(super) fn drain_range<T, A: CVecAlloc>(
+    vec: &mut CVec<T, A>,
+    range: Range<usize>,
+) -> Drain<'_, T, A> {
     let len = vec.len();
     debug_assert!(range.start <= range.end && range.end <= len);
     let count = range.end - range.start;
@@ -136,14 +141,16 @@ pub(super) fn drain_range<T>(vec: &mut Vec64<T>, range: Range<usize>) -> Drain<'
 
 /// Returns `true` if `I` is a [`Drain`] over elements of type `T`.
 #[inline]
-pub(super) fn is_drain<T, I: Iterator<Item = T>>() -> bool {
-    type_id::<I>() == type_id::<Drain<'_, T>>()
+pub(super) fn is_drain<T, I: Iterator<Item = T>, A: CVecAlloc>() -> bool {
+    type_id::<I>() == type_id::<Drain<'_, T, A>>()
 }
 
 /// Returns the remaining elements of `iter` if it is a [`Drain`] or the by-value
-/// iterator of a `Vec64`, which both have them in contiguous memory.
+/// iterator of a vector that uses `A`, which both have them in contiguous memory.
 #[inline]
-pub(in crate::vec64) fn remaining_slice<T, I: Iterator<Item = T>>(iter: &I) -> Option<&[T]> {
+pub(in crate::vec64) fn remaining_slice<T, I: Iterator<Item = T>, A: CVecAlloc>(
+    iter: &I,
+) -> Option<&[T]> {
     let iter = &raw const *iter;
     // SAFETY: matching type IDs establish that `I` is the type in the condition
     // for some element type `U`, where `U` and `T` differ at most in lifetimes.
@@ -152,10 +159,10 @@ pub(in crate::vec64) fn remaining_slice<T, I: Iterator<Item = T>>(iter: &I) -> O
     // borrow in a `Drain` remains unknown. It is live for as long as `iter`, and
     // the result cannot outlive the reference to `iter`.
     unsafe {
-        if type_id::<I>() == type_id::<IntoIter<T>>() {
-            Some((*iter.cast::<IntoIter<T>>()).as_slice())
-        } else if is_drain::<T, I>() {
-            Some((*iter.cast::<Drain<'_, T>>()).as_slice())
+        if type_id::<I>() == type_id::<IntoIter<T, A>>() {
+            Some((*iter.cast::<IntoIter<T, A>>()).as_slice())
+        } else if is_drain::<T, I, A>() {
+            Some((*iter.cast::<Drain<'_, T, A>>()).as_slice())
         } else {
             None
         }
@@ -198,10 +205,10 @@ fn type_id<T>() -> TypeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vec64;
+    use crate::{Vec64, vec64};
 
     fn check<T, I: Iterator<Item = T>>(_: &I) -> bool {
-        is_drain::<T, I>()
+        is_drain::<T, I, Vec64Alloc>()
     }
 
     #[test]
@@ -233,13 +240,13 @@ mod tests {
         let mut v: Vec64<&str> = text.iter().map(String::as_str).collect();
         let mut drain = v.drain(..);
         drain.next();
-        assert_eq!(remaining_slice(&drain), Some(&["b", "c"][..]));
+        assert_eq!(remaining_slice::<_, _, Vec64Alloc>(&drain), Some(&["b", "c"][..]));
         drop(drain);
         let mut iter = vec64![1u64, 2, 3].into_iter();
         iter.next_back();
-        assert_eq!(remaining_slice(&iter), Some(&[1, 2][..]));
-        assert_eq!(remaining_slice(&vec![1u64].into_iter()), None);
-        assert_eq!(remaining_slice(&(0..3u64)), None);
+        assert_eq!(remaining_slice::<_, _, Vec64Alloc>(&iter), Some(&[1, 2][..]));
+        assert_eq!(remaining_slice::<_, _, Vec64Alloc>(&vec![1u64].into_iter()), None);
+        assert_eq!(remaining_slice::<_, _, Vec64Alloc>(&(0..3u64)), None);
     }
 
     #[test]

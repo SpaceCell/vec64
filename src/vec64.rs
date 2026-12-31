@@ -6,10 +6,11 @@
 //! of the allocation is 64-byte aligned for SIMD, cache line, and
 //! low-level hardware optimisations.
 
-use std::alloc::{Allocator, Layout, handle_alloc_error};
+use std::alloc::{Allocator, Global, Layout, handle_alloc_error};
 use std::borrow::{Borrow, BorrowMut};
 use std::fmt::{Debug, Display, Formatter, Result};
 use std::hint::assert_unchecked;
+use std::marker::PhantomData;
 use std::mem::{self, ManuallyDrop};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -24,12 +25,36 @@ use crate::alloc64::ALIGN_64;
 #[cfg(all(feature = "mmap", target_os = "linux"))]
 use crate::mmap_alloc::uses_mmap;
 
+pub mod cvec;
 mod methods;
 mod traits;
 
+use cvec::CVecAlloc;
 use methods::remaining_slice;
 
 pub use methods::{Drain, ExtractIf, Splice, TailGuard};
+
+/// # CVec
+///
+/// Vector with a fixed C layout that uses the program's global allocator.
+///
+/// ## Purpose
+/// Rust does not guarantee the field order of `Vec` across compiler versions, which
+/// prevents a `Vec` from being shared with C or with separately compiled Rust code.
+/// `CVec` has a fixed order, and behaves as a `Vec` in normal use.
+///
+/// ## Behaviour
+/// - The stable `Vec` methods and slice access are available, along with comparisons
+///   between `CVec` and `Vec`.
+/// - `clone` returns a `Vec`. Cloning a struct that contains a `CVec` still produces a
+///   `CVec` for that field.
+/// - `CVec::from` and `Vec::from` convert in both directions without copying the
+///   elements or allocating.
+///
+/// ## Layout
+/// The layout is the same as for [`Vec64`]. The fields are the pointer,
+/// length and capacity, in that order, and each is the size of a pointer.
+pub type CVec<T> = cvec::CVec<T, Global>;
 
 /// # Vec64
 ///
@@ -71,28 +96,7 @@ pub use methods::{Drain, ExtractIf, Splice, TailGuard};
 ///   place.
 /// - The pointer is never null, and is dangling when nothing is allocated.
 /// - Capacity is counted in elements, and is `usize::MAX` for zero-sized elements.
-#[repr(C)]
-pub struct Vec64<T> {
-    ptr: NonNull<T>,
-    len: usize,
-    cap: usize,
-}
-
-// SAFETY: `Vec64` owns its elements, and can be sent whenever `T` can.
-unsafe impl<T: Send> Send for Vec64<T> {}
-// SAFETY: `&Vec64` only provides shared access to the elements.
-unsafe impl<T: Sync> Sync for Vec64<T> {}
-
-impl<T> Drop for Vec64<T> {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: the fields describe an allocation from `Vec64Alloc` that this
-        // value owns. `Vec` drops the elements and frees the memory.
-        drop(unsafe {
-            Vec::from_raw_parts_in(self.ptr.as_ptr(), self.len, self.cap, Vec64Alloc::default())
-        });
-    }
-}
+pub type Vec64<T> = cvec::CVec<T, Vec64Alloc>;
 
 /// Marker trait for the number types supported by [`Vec64::zeros`].
 ///
@@ -135,21 +139,24 @@ impl<T: ZeroBits> Vec64<T> {
     }
 }
 
-impl<T> Vec64<T> {
+impl<T, A: CVecAlloc> cvec::CVec<T, A> {
     #[inline]
     pub const fn new() -> Self {
         Self {
             ptr: NonNull::dangling(),
             len: 0,
             cap: if mem::size_of::<T>() == 0 { usize::MAX } else { 0 },
+            alloc: PhantomData,
         }
     }
 
     #[inline]
     pub fn with_capacity(cap: usize) -> Self {
-        Self::from(Vec::with_capacity_in(cap, Vec64Alloc::default()))
+        Self::from(Vec::with_capacity_in(cap, A::default()))
     }
+}
 
+impl<T> Vec64<T> {
     /// Allocates `len` zero-initialised elements without an explicit fill pass.
     ///
     /// ## Behaviour
@@ -239,7 +246,9 @@ impl<T> Vec64<T> {
         let vec = unsafe { Vec::from_raw_parts_in(ptr, len, capacity, Vec64Alloc::default()) };
         Self::from(vec)
     }
+}
 
+impl<T, A: CVecAlloc> cvec::CVec<T, A> {
     /// Splits the collection at the given index.
     ///
     /// Returns a newly allocated vector containing the elements in the range `[at, len)`.
@@ -270,9 +279,11 @@ impl<T> Vec64<T> {
         if at > self.len {
             assert_failed(at, self.len);
         }
-        Vec64::from(self.as_custom_vec(|vec| vec.split_off(at)))
+        Self::from(self.as_custom_vec(|vec| vec.split_off(at)))
     }
+}
 
+impl<T> Vec64<T> {
     /// Removes the elements in the range `[start, end)`, shifting any later
     /// elements left so the surviving prefix and suffix become contiguous.
     ///
@@ -723,7 +734,7 @@ impl<T: Sync + Send> Vec64<T> {
     }
 }
 
-impl<T: Copy> Vec64<T> {
+impl<T: Copy, A: CVecAlloc> cvec::CVec<T, A> {
     #[inline]
     pub fn from_slice(slice: &[T]) -> Self {
         let mut v = Self::with_capacity(slice.len());
@@ -737,7 +748,7 @@ impl<T: Copy> Vec64<T> {
     }
 }
 
-impl<T: Clone> Vec64<T> {
+impl<T: Clone, A: CVecAlloc> cvec::CVec<T, A> {
     #[inline]
     pub fn from_slice_clone(slice: &[T]) -> Self {
         let mut v = Self::with_capacity(slice.len());
@@ -746,13 +757,13 @@ impl<T: Clone> Vec64<T> {
     }
 }
 
-impl<T> Default for Vec64<T> {
+impl<T, A: CVecAlloc> Default for cvec::CVec<T, A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T> Deref for Vec64<T> {
+impl<T, A: CVecAlloc> Deref for cvec::CVec<T, A> {
     type Target = [T];
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -760,31 +771,31 @@ impl<T> Deref for Vec64<T> {
     }
 }
 
-impl<T> DerefMut for Vec64<T> {
+impl<T, A: CVecAlloc> DerefMut for cvec::CVec<T, A> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.as_mut_slice()
     }
 }
 
-impl<T: Clone> Clone for Vec64<T> {
+impl<T: Clone, A: CVecAlloc> Clone for cvec::CVec<T, A> {
     fn clone(&self) -> Self {
         // SAFETY: the fields describe a valid `Vec`, which is only read here.
         // `ManuallyDrop` leaves ownership with `self`.
         let vec = ManuallyDrop::new(unsafe {
-            Vec::from_raw_parts_in(self.ptr.as_ptr(), self.len, self.cap, Vec64Alloc::default())
+            Vec::from_raw_parts_in(self.ptr.as_ptr(), self.len, self.cap, A::default())
         });
         Self::from(Vec::clone(&vec))
     }
 }
 
-impl<T: Debug> Debug for Vec64<T> {
+impl<T: Debug, A: CVecAlloc> Debug for cvec::CVec<T, A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         self.as_slice().fmt(f)
     }
 }
 
-impl<T: Display> Display for Vec64<T> {
+impl<T: Display, A: CVecAlloc> Display for cvec::CVec<T, A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         write!(f, "[")?;
         for (i, item) in self.iter().enumerate() {
@@ -797,21 +808,21 @@ impl<T: Display> Display for Vec64<T> {
     }
 }
 
-/// By-value iterator over the elements of a [`Vec64`].
+/// By-value iterator over the elements of a [`Vec64`] or [`CVec`].
 ///
-/// This alias exposes `std::vec::IntoIter<T, Vec64Alloc>` on stable Rust.
-pub type IntoIter<T> = <Vec<T, Vec64Alloc> as IntoIterator>::IntoIter;
+/// This alias exposes `std::vec::IntoIter<T, A>` on stable Rust.
+pub type IntoIter<T, A = Vec64Alloc> = <Vec<T, A> as IntoIterator>::IntoIter;
 
-impl<T> IntoIterator for Vec64<T> {
+impl<T, A: CVecAlloc> IntoIterator for cvec::CVec<T, A> {
     type Item = T;
-    type IntoIter = IntoIter<T>;
+    type IntoIter = IntoIter<T, A>;
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.into_custom_vec().into_iter()
     }
 }
 
-impl<'a, T> IntoIterator for &'a Vec64<T> {
+impl<'a, T, A: CVecAlloc> IntoIterator for &'a cvec::CVec<T, A> {
     type Item = &'a T;
     type IntoIter = Iter<'a, T>;
     #[inline]
@@ -819,7 +830,7 @@ impl<'a, T> IntoIterator for &'a Vec64<T> {
         self.iter()
     }
 }
-impl<'a, T> IntoIterator for &'a mut Vec64<T> {
+impl<'a, T, A: CVecAlloc> IntoIterator for &'a mut cvec::CVec<T, A> {
     type Item = &'a mut T;
     type IntoIter = IterMut<'a, T>;
     #[inline]
@@ -841,12 +852,12 @@ fn has_unknown_length(lower: usize, upper: Option<usize>) -> bool {
     }
 }
 
-impl<T> Extend<T> for Vec64<T> {
+impl<T, A: CVecAlloc> Extend<T> for cvec::CVec<T, A> {
     #[inline]
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         let iter = iter.into_iter();
         let (lower, upper) = iter.size_hint();
-        if remaining_slice(&iter).is_some() {
+        if remaining_slice::<T, _, A>(&iter).is_some() {
             self.append_elements(iter);
             return;
         }
@@ -865,7 +876,7 @@ impl<T> Extend<T> for Vec64<T> {
     }
 }
 
-impl<T> FromIterator<T> for Vec64<T> {
+impl<T, A: CVecAlloc> FromIterator<T> for cvec::CVec<T, A> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let iterator = iter.into_iter();
@@ -876,30 +887,30 @@ impl<T> FromIterator<T> for Vec64<T> {
             v.extend_desugared(iterator);
             return v;
         }
-        if remaining_slice(&iterator).is_some() {
+        if remaining_slice::<T, _, A>(&iterator).is_some() {
             let mut v = Self::with_capacity(capacity);
             v.append_elements(iterator);
             return v;
         }
-        let mut v = Vec::with_capacity_in(capacity, Vec64Alloc::default());
+        let mut v = Vec::with_capacity_in(capacity, A::default());
         v.extend(iterator);
         Self::from(v)
     }
 }
 
-impl<T> From<Vec<T, Vec64Alloc>> for Vec64<T> {
+impl<T, A: CVecAlloc> From<Vec<T, A>> for cvec::CVec<T, A> {
     #[inline]
-    fn from(v: Vec<T, Vec64Alloc>) -> Self {
+    fn from(v: Vec<T, A>) -> Self {
         let mut v = ManuallyDrop::new(v);
         // SAFETY: the pointer of a `Vec` is never null.
         let ptr = unsafe { NonNull::new_unchecked(v.as_mut_ptr()) };
-        Self { ptr, len: v.len(), cap: v.capacity() }
+        Self { ptr, len: v.len(), cap: v.capacity(), alloc: PhantomData }
     }
 }
 
-impl<T> From<Vec64<T>> for Vec<T, Vec64Alloc> {
+impl<T, A: CVecAlloc> From<cvec::CVec<T, A>> for Vec<T, A> {
     #[inline]
-    fn from(v: Vec64<T>) -> Self {
+    fn from(v: cvec::CVec<T, A>) -> Self {
         v.into_custom_vec()
     }
 }
@@ -933,20 +944,20 @@ impl<T> From<Vec<T>> for Vec64<T> {
     }
 }
 
-impl<T> From<&[T]> for Vec64<T>
+impl<T, A: CVecAlloc> From<&[T]> for cvec::CVec<T, A>
 where
     T: Clone,
 {
     #[inline]
     fn from(s: &[T]) -> Self {
-        let mut v = Vec::with_capacity_in(s.len(), Vec64Alloc::default());
+        let mut v = Vec::with_capacity_in(s.len(), A::default());
         v.extend_from_slice(s);
         Self::from(v)
     }
 }
 
 /// Moves the elements of an array into a new allocation.
-impl<T, const N: usize> From<[T; N]> for Vec64<T> {
+impl<T, A: CVecAlloc, const N: usize> From<[T; N]> for cvec::CVec<T, A> {
     #[inline]
     fn from(array: [T; N]) -> Self {
         let mut v = Self::with_capacity(N);
@@ -962,7 +973,7 @@ impl<T, const N: usize> From<[T; N]> for Vec64<T> {
 }
 
 /// Clones the elements of an array into a new allocation.
-impl<T: Clone, const N: usize> From<&[T; N]> for Vec64<T> {
+impl<T: Clone, A: CVecAlloc, const N: usize> From<&[T; N]> for cvec::CVec<T, A> {
     #[inline]
     fn from(array: &[T; N]) -> Self {
         Self::from(array.as_slice())
@@ -970,33 +981,33 @@ impl<T: Clone, const N: usize> From<&[T; N]> for Vec64<T> {
 }
 
 /// Clones the elements of an array into a new allocation.
-impl<T: Clone, const N: usize> From<&mut [T; N]> for Vec64<T> {
+impl<T: Clone, A: CVecAlloc, const N: usize> From<&mut [T; N]> for cvec::CVec<T, A> {
     #[inline]
     fn from(array: &mut [T; N]) -> Self {
         Self::from(array.as_slice())
     }
 }
 
-impl<T> AsRef<[T]> for Vec64<T> {
+impl<T, A: CVecAlloc> AsRef<[T]> for cvec::CVec<T, A> {
     #[inline]
     fn as_ref(&self) -> &[T] {
         self.as_slice()
     }
 }
-impl<T> AsMut<[T]> for Vec64<T> {
+impl<T, A: CVecAlloc> AsMut<[T]> for cvec::CVec<T, A> {
     #[inline]
     fn as_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T> Borrow<[T]> for Vec64<T> {
+impl<T, A: CVecAlloc> Borrow<[T]> for cvec::CVec<T, A> {
     #[inline]
     fn borrow(&self) -> &[T] {
         self.as_slice()
     }
 }
-impl<T> BorrowMut<[T]> for Vec64<T> {
+impl<T, A: CVecAlloc> BorrowMut<[T]> for cvec::CVec<T, A> {
     #[inline]
     fn borrow_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
