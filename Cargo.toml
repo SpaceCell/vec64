@@ -87,7 +87,3 @@ required-features = ["mmap"]
 [[bench]]
 name = "concat"
 harness = false
-
-[[bench]]
-name = "vec_methods"
-harness = false
