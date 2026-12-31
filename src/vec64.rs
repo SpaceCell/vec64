@@ -24,17 +24,12 @@ use crate::alloc64::ALIGN_64;
 #[cfg(all(feature = "mmap", target_os = "linux"))]
 use crate::mmap_alloc::uses_mmap;
 
-mod drain;
-mod extract_if;
 mod methods;
-mod splice;
 mod traits;
 
-use drain::remaining_slice;
+use methods::remaining_slice;
 
-pub use drain::{Drain, TailGuard};
-pub use extract_if::ExtractIf;
-pub use splice::Splice;
+pub use methods::{Drain, ExtractIf, Splice, TailGuard};
 
 /// # Vec64
 ///

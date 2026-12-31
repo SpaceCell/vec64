@@ -8,8 +8,8 @@ use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::slice;
 
-use super::Vec64;
-use super::methods::SetLenOnDrop;
+use super::SetLenOnDrop;
+use crate::vec64::Vec64;
 
 /// Iterator over the elements removed by [`Vec64::splice`].
 ///

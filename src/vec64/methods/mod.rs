@@ -3,6 +3,11 @@
 //! Provides the inherent methods of the standard library's `Vec` with the same
 //! names, signatures and results.
 //!
+//! ## Structure
+//! - `mod.rs`: the methods
+//! - `drain.rs`, `extract_if.rs` and `splice.rs`: the iterators that the methods of
+//!   the same name return
+//!
 //! ## Details
 //! - Element access, `push` and `pop` operate on the fields of `Vec64`.
 //! - Most other methods run std's own implementation through
@@ -20,10 +25,20 @@ use std::ops::{Bound, Range, RangeBounds};
 use std::ptr::{self, NonNull};
 use std::slice;
 
-use super::drain::{drain_range, is_drain, remaining_slice};
-use super::splice::RemovedRange;
-use super::{Drain, ExtractIf, Splice, Vec64};
+use super::Vec64;
 use crate::Vec64Alloc;
+
+mod drain;
+mod extract_if;
+mod splice;
+
+pub(super) use drain::remaining_slice;
+use drain::{drain_range, is_drain};
+use splice::RemovedRange;
+
+pub use drain::{Drain, TailGuard};
+pub use extract_if::ExtractIf;
+pub use splice::Splice;
 
 /// Size in bytes from which a drain is appended with a loop in place of `memcpy`.
 ///
@@ -34,7 +49,7 @@ const LOOP_COPY_MIN: usize = 128 * 1024;
 
 /// Counts elements in a local variable, and sets the length of a vector when
 /// dropped, including while unwinding.
-pub(super) struct SetLenOnDrop<'a> {
+struct SetLenOnDrop<'a> {
     pub(super) target: &'a mut usize,
     pub(super) len: usize,
 }

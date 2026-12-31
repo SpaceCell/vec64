@@ -19,7 +19,7 @@ use std::mem;
 use std::ops::Range;
 use std::ptr::{self, NonNull};
 
-use super::{IntoIter, Vec64};
+use crate::vec64::{IntoIter, Vec64};
 
 /// Iterator over the elements removed by [`Vec64::drain`].
 ///
@@ -155,7 +155,7 @@ pub(super) fn is_drain<T, I: Iterator<Item = T>>() -> bool {
 /// Optimised builds resolve the type at compile time, which leaves no check in
 /// code that uses other iterators.
 #[inline]
-pub(super) fn remaining_slice<T, I: Iterator<Item = T>>(iter: &I) -> Option<&[T]> {
+pub(in crate::vec64) fn remaining_slice<T, I: Iterator<Item = T>>(iter: &I) -> Option<&[T]> {
     let iter = &raw const *iter;
     // SAFETY: matching type IDs establish that `I` is the type in the condition
     // for some element type `U`, where `U` and `T` differ at most in lifetimes.
