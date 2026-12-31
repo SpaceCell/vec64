@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-/* Matches the layout of Vec64<T> for every element type. */
+/* C layout of Vec64<T>, for any element type. */
 typedef struct {
     void *ptr;  /* first element, never null */
     size_t len; /* number of elements */
@@ -18,11 +18,11 @@ typedef struct {
 } vec64;
 
 /*
- * `element_size` is the size of each element, for example sizeof(double).
+ * Pass the size of the element type as `element_size`, for example sizeof(double).
  *
- * Functions that return bool return false and leave the vector unchanged when memory is
- * not available or a position is out of range. Pointers to values and elements must not
- * refer to the memory of the vector that is being changed.
+ * The bool functions return false when memory is unavailable or a position is out of
+ * range, and leave the vector unchanged. Pointers to values and elements must not refer
+ * to the vector being changed.
  */
 
 /* Creating and freeing */
@@ -41,14 +41,14 @@ bool vec64_insert(vec64 *vec, size_t index, const void *value, size_t element_si
 bool vec64_append(vec64 *vec, vec64 *other, size_t element_size);
 bool vec64_resize(vec64 *vec, size_t len, const void *value, size_t element_size);
 
-/* Removing elements. `value` receives the element, and can be NULL for vec64_remove. */
+/* Removing elements. The element is written to `value`, which can be NULL in vec64_remove. */
 bool vec64_pop(vec64 *vec, void *value, size_t element_size);
 bool vec64_remove(vec64 *vec, size_t index, void *value, size_t element_size);
 bool vec64_delete_range(vec64 *vec, size_t start, size_t end, size_t element_size);
 bool vec64_split_off(vec64 *vec, size_t at, vec64 *tail, size_t element_size);
 void vec64_truncate(vec64 *vec, size_t len);
 
-/* Avoids warnings for functions that a program does not call. */
+/* Suppress unused function warnings from VEC64_DEFINE. */
 #if defined(__GNUC__) || defined(__clang__)
 #define VEC64_INLINE static inline __attribute__((unused))
 #else
@@ -56,7 +56,7 @@ void vec64_truncate(vec64 *vec, size_t len);
 #endif
 
 /*
- * Vectors for one element type:
+ * Typed vectors:
  *
  *     vec64_f64 prices;
  *     vec64_f64_init(&prices);
@@ -64,7 +64,7 @@ void vec64_truncate(vec64 *vec, size_t len);
  *     prices.ptr[0] = 99.0;
  *     vec64_f64_free(&prices);
  *
- * VEC64_DEFINE adds types and functions for other elements, for example
+ * Use VEC64_DEFINE for other element types, for example
  * VEC64_DEFINE(vec64_point, struct point).
  */
 #define VEC64_DEFINE(name, type)                                                           \

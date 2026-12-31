@@ -1,4 +1,4 @@
-//! Shares a `Vec64` with a library that was built by a different compiler version.
+//! Uses a `Vec64` from a library built with a different compiler version.
 
 use vec64::Vec64;
 
@@ -12,7 +12,7 @@ fn main() {
     // SAFETY: the library returns a valid vector of `f64`.
     let mut prices = unsafe { prices_new(4) };
 
-    // The memory comes from the library, and is used as any other `Vec64`.
+    // Use the library's memory as any other `Vec64`.
     prices[0] = 99.0;
     prices.push(250.0);
     prices.extend([101.5, 98.0]);

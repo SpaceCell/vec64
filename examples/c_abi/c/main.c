@@ -12,7 +12,7 @@ int main(void) {
     double extra[] = {101.5, 98.0};
     if (!vec64_f64_push(&prices, 250.0) || !vec64_f64_extend(&prices, extra, 2)) return 1;
 
-    /* The elements are an ordinary C array. */
+    /* Access the elements as a C array. */
     prices.ptr[0] = 99.0;
 
     printf("C: %zu prices, total %g\n", prices.len, prices_total(&prices));

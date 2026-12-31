@@ -9,7 +9,7 @@ use std::ptr;
 use vec64::Vec64;
 use vec64::c_api::*;
 
-/// Calls the C functions for one element type.
+/// Typed vector for calling the C functions in tests.
 struct Caller<T>(Vec64<T>);
 
 impl<T: Copy> Caller<T> {
@@ -37,7 +37,7 @@ fn check_random_operations<T: Copy + PartialEq + Debug + Default>(item: impl Fn(
     let steps = if cfg!(miri) { 300 } else { 20_000 };
     for step in 0..steps {
         let len = expected.len();
-        // Positions include one that is out of range.
+        // Include an out of range position.
         let (a, b) = (random(len + 2), random(len + 2));
         let value = item(step);
         let source = (&raw const value).cast::<u8>();
@@ -108,13 +108,13 @@ fn check_random_operations<T: Copy + PartialEq + Debug + Default>(item: impl Fn(
                     let mut copy = Caller::<T>::new();
                     assert!(vec64_clone(copy.vec(), v, size));
                     assert_eq!(copy.0, expected[..]);
-                    // The copy is freed by Rust, and the original by the C function.
+                    // Free the original through C and the copy in Rust.
                     vec64_free(v, size);
                     assert_eq!((c.0.len(), c.0.capacity()), (0, 0));
                     c = copy;
                 }
                 _ => {
-                    // Rust continues with the memory from the C functions.
+                    // Grow memory from the C functions in Rust.
                     c.0.reserve(random(50));
                     c.0.push(value);
                     expected.push(value);

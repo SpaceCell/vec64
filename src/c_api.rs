@@ -14,12 +14,12 @@
 //! - Methods with closures or iterators, such as `retain` and `drain`, are not included.
 //!
 //! ## Safety
-//! Every function that receives a vector requires:
-//! - pointers to valid vectors, and `element_size` to be the size of their elements.
+//! Callers must provide:
+//! - pointers to valid vectors, with the size of their elements as `element_size`.
 //! - elements that do not own other memory, and that do not require an alignment above 64
 //!   bytes.
-//! - pointers to elements to be valid for the number of elements that are read or
-//!   written, outside the memory of the vector.
+//! - pointers to elements that are valid for the number of elements read or written, and
+//!   do not refer to the memory of the vector.
 
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -121,8 +121,8 @@ pub unsafe extern "C" fn vec64_shrink_to_fit(vec: *mut Vec64<u8>, element_size: 
 /// See the [module documentation](self).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vec64_free(vec: *mut Vec64<u8>, element_size: usize) {
-    // SAFETY: upheld by the caller. The vector is replaced before the memory is freed,
-    // which is valid as a vector of bytes for the reason given in `set_capacity`.
+    // SAFETY: upheld by the caller. Replace the vector before freeing its memory, which
+    // is valid as a vector of bytes as described in `set_capacity`.
     unsafe {
         let (ptr, _, cap) = vec.replace(vec64_new()).into_raw_parts();
         if cap > 0 && element_size > 0 {
