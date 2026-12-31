@@ -2,9 +2,50 @@
 
 ## Unreleased
 
+`Vec64` now has a fixed layout, and `vec64` builds on stable Rust from version
+1.100.
+
 ### Added
-ZeroBits trait for faster zero initiation when simply making all the bits zero works. For certain types, this is an invalid operation, hence the marker trait helps avoid
-unsafe propagating for every call-site once implemented for a given type.
+- `Vec64` is a `#[repr(C)]` struct of pointer, length and capacity, which other
+  compilers and C can read in place.
+- The stable methods of `Vec` are now defined on `Vec64`, including
+  `from_fn`, `from_parts`, `into_parts` and `into_raw_parts`.
+- `Drain`, `Splice` and `ExtractIf` are the iterators returned by
+  `Vec64::drain`, `Vec64::splice` and `Vec64::extract_if`. `Drain` is an alias
+  for `std::vec::IntoIter<T, TailGuard<'_, T>>`, and `TailGuard` restores the
+  source vector when the iterator is dropped.
+- `IntoIter<T>` is an alias for the iterator returned by `Vec64::into_iter`.
+- `Vec64` implements `From` for `[T; N]`, `&[T; N]`, `&mut [T; N]`, `Cow<[T]>` and
+  `Box<[T]>`.
+- `Vec64` compares with slices, arrays and `Cow<[T]>`, and implements `Eq`, `Ord`
+  and `Hash`. `extend` also accepts iterators over references to `Copy` types.
+- `Vec64::new` can now be called in constants.
+- ZeroBits trait for faster zero initiation when simply making all the bits zero works. For certain types, this is an invalid operation, hence the marker trait helps avoid
+  unsafe propagating for every call-site once implemented for a given type.
+
+### Changed
+- Converting a `Vec` with elements aligned to at least 64 bytes now reuses its
+  memory. Under the `mmap` feature, sizes that use a memory mapping are still
+  copied.
+
+### Fixed
+- `vec64![a, b]` and `vec64![bool a, b]` evaluated each element twice, which ran
+  function calls and allocations an additional time.
+- `try_reserve` and `try_reserve_exact` now return an error for sizes within 64
+  bytes of the maximum, where they previously panicked. `Alloc64Global` returns
+  a null pointer for these sizes.
+
+### Breaking changes
+- The inner `Vec` is no longer available through `.0`, and `Vec64(vec)` is
+  replaced by `Vec64::from(vec)`. `Vec::from(vec64)` converts in the other
+  direction without copying.
+- `Vec64<T>` now dereferences to `[T]` rather than `Vec<T, Vec64Alloc>`.
+- Values borrowed by the elements of a `Vec64` must now outlive the `Vec64`
+  itself. For example, in `Vec64<&T>`, the referenced values need to be declared
+  before the vector.
+- `Option<Vec64<T>>` has the same size as `Vec64<T>`, whereas other enums that
+  contain a `Vec64` may be larger than before.
+- The minimum supported Rust version is now 1.100.
 
 ## [0.5.4] - 2026-10-04
 

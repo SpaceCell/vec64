@@ -1,10 +1,8 @@
-#![feature(allocator_ext)]
-
 //! Benchmark: middle-range delete on a large mmap-backed Vec64<u64>.
 //!
 //! Three paths compared:
 //!   1. `Vec64::delete_range`   - splice via mmap + 2x mremap (this crate's feature).
-//!   2. `Vec::drain(start..end)` - in-place memmove of the tail leftward.
+//!   2. `Vec64::drain(start..end)` - in-place memmove of the tail leftward.
 //!   3. realloc-and-copy        - allocate fresh Vec64, copy head + copy tail,
 //!                                drop old. Mirrors what a naive caller does
 //!                                without an in-place delete primitive.
@@ -95,8 +93,8 @@ fn run_size(label: &str, n: usize, delete_frac_lo: f64, delete_frac_hi: f64, ite
         v
     });
 
-    bench_path("Vec::drain (memmove)", n, start, end, iters, |mut v| {
-        v.0.drain(start..end);
+    bench_path("Vec64::drain (memmove)", n, start, end, iters, |mut v| {
+        v.drain(start..end);
         v
     });
 

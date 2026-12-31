@@ -46,7 +46,9 @@
 //! visible to the other, and in-place page remapping on the owning side
 //! invalidates the remote view. Treat such buffers as immutable after
 //! sharing, or coordinate the lifecycle externally.
-use core::alloc::{AllocError, Allocator, AllocatorNightly, Layout};
+#[cfg(allocator_nightly)]
+use core::alloc::AllocatorNightly;
+use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::NonNull;
 use std::ptr::slice_from_raw_parts_mut;
 
@@ -209,7 +211,8 @@ unsafe fn heap_shrink(
         .ok_or(AllocError)
 }
 
-// Required by `Vec` methods such as `drain` for non-global allocators.
+/// Allows `Vec` to provide its nightly-only methods with this allocator.
+#[cfg(allocator_nightly)]
 impl AllocatorNightly for MAllocPg64 {}
 
 unsafe impl Allocator for MAllocPg64 {
@@ -333,7 +336,7 @@ unsafe impl Allocator for MAllocPg64 {
         if !old_mmap && !new_mmap {
             let new_block = heap_alloc_zeroed(new)?;
             unsafe {
-                core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_block.as_mut_ptr(), old.size());
+                core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_block.cast::<u8>().as_ptr(), old.size());
                 heap_dealloc(ptr, old);
             }
             return Ok(new_block);
@@ -368,7 +371,7 @@ unsafe impl Allocator for MAllocPg64 {
         if old_mmap && !new_mmap {
             let new_block = heap_alloc(new)?;
             unsafe {
-                core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_block.as_mut_ptr(), new.size());
+                core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_block.cast::<u8>().as_ptr(), new.size());
                 let old_mapped = mapped_size(old.size());
                 libc::munmap(ptr.as_ptr() as *mut libc::c_void, old_mapped);
             }
@@ -419,12 +422,12 @@ mod tests {
         for size in [1, 64, 4096, HUGE_PAGE, HUGE_PAGE + 1] {
             let layout = Layout::from_size_align(size, 1).unwrap();
             let ptr = a.allocate(layout).expect("allocate failed");
-            let addr = ptr.as_non_null_ptr().as_ptr() as usize;
+            let addr = ptr.cast::<u8>().as_ptr() as usize;
             assert_eq!(
                 addr % 64, 0,
                 "Pointer {:#x} not 64-byte aligned for size {}", addr, size
             );
-            unsafe { a.deallocate(ptr.as_non_null_ptr(), layout) };
+            unsafe { a.deallocate(ptr.cast::<u8>(), layout) };
         }
     }
 
@@ -436,9 +439,9 @@ mod tests {
         let ptr = a.allocate(layout).expect("allocate failed");
         // Heap allocations return layout.size, not HUGE_PAGE
         assert!(ptr.len() < HUGE_PAGE, "Small alloc should use heap, not mmap");
-        let addr = ptr.as_non_null_ptr().as_ptr() as usize;
+        let addr = ptr.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
-        unsafe { a.deallocate(ptr.as_non_null_ptr(), layout) };
+        unsafe { a.deallocate(ptr.cast::<u8>(), layout) };
     }
 
     #[test]
@@ -448,7 +451,7 @@ mod tests {
         let ptr = a.allocate(layout).expect("allocate failed");
         // Mmap allocations return mapped_size
         assert!(ptr.len() >= HUGE_PAGE * 2);
-        unsafe { a.deallocate(ptr.as_non_null_ptr(), layout) };
+        unsafe { a.deallocate(ptr.cast::<u8>(), layout) };
     }
 
     #[test]
@@ -458,10 +461,10 @@ mod tests {
             let layout = Layout::from_size_align(size, 1).unwrap();
             let ptr = a.allocate_zeroed(layout).expect("allocate_zeroed failed");
             let data = unsafe {
-                std::slice::from_raw_parts(ptr.as_non_null_ptr().as_ptr(), size)
+                std::slice::from_raw_parts(ptr.cast::<u8>().as_ptr(), size)
             };
             assert!(data.iter().all(|&b| b == 0));
-            unsafe { a.deallocate(ptr.as_non_null_ptr(), layout) };
+            unsafe { a.deallocate(ptr.cast::<u8>(), layout) };
         }
     }
 
@@ -473,7 +476,7 @@ mod tests {
 
         // Write a pattern
         let data = unsafe {
-            std::slice::from_raw_parts_mut(ptr.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts_mut(ptr.cast::<u8>().as_ptr(), 1024)
         };
         for (i, byte) in data.iter_mut().enumerate() {
             *byte = (i % 256) as u8;
@@ -482,20 +485,20 @@ mod tests {
         // Grow within heap range
         let medium = Layout::from_size_align(64 * 1024, 1).unwrap();
         let grown = unsafe {
-            a.grow(ptr.as_non_null_ptr(), small, medium).expect("grow failed")
+            a.grow(ptr.cast::<u8>(), small, medium).expect("grow failed")
         };
 
-        let addr = grown.as_non_null_ptr().as_ptr() as usize;
+        let addr = grown.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
 
         let check = unsafe {
-            std::slice::from_raw_parts(grown.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), 1024)
         };
         for (i, &byte) in check.iter().enumerate() {
             assert_eq!(byte, (i % 256) as u8, "Data corrupted at offset {}", i);
         }
 
-        unsafe { a.deallocate(grown.as_non_null_ptr(), medium) };
+        unsafe { a.deallocate(grown.cast::<u8>(), medium) };
     }
 
     #[test]
@@ -506,7 +509,7 @@ mod tests {
 
         // Write a pattern
         let data = unsafe {
-            std::slice::from_raw_parts_mut(ptr.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts_mut(ptr.cast::<u8>().as_ptr(), 1024)
         };
         for (i, byte) in data.iter_mut().enumerate() {
             *byte = (i % 256) as u8;
@@ -515,20 +518,20 @@ mod tests {
         // Grow past threshold into mmap territory
         let big = Layout::from_size_align(HUGE_PAGE + 4096, 1).unwrap();
         let grown = unsafe {
-            a.grow(ptr.as_non_null_ptr(), small, big).expect("grow failed")
+            a.grow(ptr.cast::<u8>(), small, big).expect("grow failed")
         };
 
-        let addr = grown.as_non_null_ptr().as_ptr() as usize;
+        let addr = grown.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
 
         let check = unsafe {
-            std::slice::from_raw_parts(grown.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), 1024)
         };
         for (i, &byte) in check.iter().enumerate() {
             assert_eq!(byte, (i % 256) as u8, "Data corrupted at offset {}", i);
         }
 
-        unsafe { a.deallocate(grown.as_non_null_ptr(), big) };
+        unsafe { a.deallocate(grown.cast::<u8>(), big) };
     }
 
     #[test]
@@ -538,7 +541,7 @@ mod tests {
         let ptr = a.allocate(medium).expect("allocate failed");
 
         let data = unsafe {
-            std::slice::from_raw_parts_mut(ptr.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts_mut(ptr.cast::<u8>().as_ptr(), 1024)
         };
         for (i, byte) in data.iter_mut().enumerate() {
             *byte = (i % 256) as u8;
@@ -547,17 +550,17 @@ mod tests {
         // Grow across huge page boundary to force mremap
         let big = Layout::from_size_align(HUGE_PAGE * 3, 1).unwrap();
         let grown = unsafe {
-            a.grow(ptr.as_non_null_ptr(), medium, big).expect("grow failed")
+            a.grow(ptr.cast::<u8>(), medium, big).expect("grow failed")
         };
 
         let check = unsafe {
-            std::slice::from_raw_parts(grown.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), 1024)
         };
         for (i, &byte) in check.iter().enumerate() {
             assert_eq!(byte, (i % 256) as u8, "Data corrupted at offset {}", i);
         }
 
-        unsafe { a.deallocate(grown.as_non_null_ptr(), big) };
+        unsafe { a.deallocate(grown.cast::<u8>(), big) };
     }
 
     #[test]
@@ -566,17 +569,17 @@ mod tests {
         // Allocate in mmap territory - gets rounded to 4MB
         let initial = Layout::from_size_align(HUGE_PAGE + 1, 1).unwrap();
         let ptr = a.allocate(initial).expect("allocate failed");
-        let original_addr = ptr.as_non_null_ptr().as_ptr() as usize;
+        let original_addr = ptr.cast::<u8>().as_ptr() as usize;
 
         // Grow within the same 4MB mapping
         let slightly_bigger = Layout::from_size_align(HUGE_PAGE * 2, 1).unwrap();
         let grown = unsafe {
-            a.grow(ptr.as_non_null_ptr(), initial, slightly_bigger).expect("grow failed")
+            a.grow(ptr.cast::<u8>(), initial, slightly_bigger).expect("grow failed")
         };
-        let grown_addr = grown.as_non_null_ptr().as_ptr() as usize;
+        let grown_addr = grown.cast::<u8>().as_ptr() as usize;
         assert_eq!(original_addr, grown_addr, "Should reuse same mapping");
 
-        unsafe { a.deallocate(grown.as_non_null_ptr(), slightly_bigger) };
+        unsafe { a.deallocate(grown.cast::<u8>(), slightly_bigger) };
     }
 
     #[test]
@@ -587,7 +590,7 @@ mod tests {
 
         // Write pattern
         let data = unsafe {
-            std::slice::from_raw_parts_mut(ptr.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts_mut(ptr.cast::<u8>().as_ptr(), 1024)
         };
         for (i, byte) in data.iter_mut().enumerate() {
             *byte = (i % 256) as u8;
@@ -596,20 +599,20 @@ mod tests {
         // Shrink below threshold back to heap
         let small = Layout::from_size_align(1024, 1).unwrap();
         let shrunk = unsafe {
-            a.shrink(ptr.as_non_null_ptr(), big, small).expect("shrink failed")
+            a.shrink(ptr.cast::<u8>(), big, small).expect("shrink failed")
         };
 
-        let addr = shrunk.as_non_null_ptr().as_ptr() as usize;
+        let addr = shrunk.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
 
         let check = unsafe {
-            std::slice::from_raw_parts(shrunk.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts(shrunk.cast::<u8>().as_ptr(), 1024)
         };
         for (i, &byte) in check.iter().enumerate() {
             assert_eq!(byte, (i % 256) as u8, "Data corrupted at offset {}", i);
         }
 
-        unsafe { a.deallocate(shrunk.as_non_null_ptr(), small) };
+        unsafe { a.deallocate(shrunk.cast::<u8>(), small) };
     }
 
     #[test]
@@ -619,7 +622,7 @@ mod tests {
         let ptr = a.allocate(big).expect("allocate failed");
 
         let data = unsafe {
-            std::slice::from_raw_parts_mut(ptr.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts_mut(ptr.cast::<u8>().as_ptr(), 1024)
         };
         for (i, byte) in data.iter_mut().enumerate() {
             *byte = (i % 256) as u8;
@@ -628,20 +631,20 @@ mod tests {
         // Shrink but stay in mmap territory
         let medium = Layout::from_size_align(HUGE_PAGE, 1).unwrap();
         let shrunk = unsafe {
-            a.shrink(ptr.as_non_null_ptr(), big, medium).expect("shrink failed")
+            a.shrink(ptr.cast::<u8>(), big, medium).expect("shrink failed")
         };
 
-        let addr = shrunk.as_non_null_ptr().as_ptr() as usize;
+        let addr = shrunk.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
 
         let check = unsafe {
-            std::slice::from_raw_parts(shrunk.as_non_null_ptr().as_ptr(), 1024)
+            std::slice::from_raw_parts(shrunk.cast::<u8>().as_ptr(), 1024)
         };
         for (i, &byte) in check.iter().enumerate() {
             assert_eq!(byte, (i % 256) as u8, "Data corrupted at offset {}", i);
         }
 
-        unsafe { a.deallocate(shrunk.as_non_null_ptr(), medium) };
+        unsafe { a.deallocate(shrunk.cast::<u8>(), medium) };
     }
 
     #[test]
@@ -652,16 +655,16 @@ mod tests {
 
         let bigger = Layout::from_size_align(4096, 1).unwrap();
         let grown = unsafe {
-            a.grow_zeroed(ptr.as_non_null_ptr(), small, bigger).expect("grow_zeroed failed")
+            a.grow_zeroed(ptr.cast::<u8>(), small, bigger).expect("grow_zeroed failed")
         };
 
         // New region should be zeroed
         let check = unsafe {
-            std::slice::from_raw_parts(grown.as_non_null_ptr().as_ptr().add(1024), 4096 - 1024)
+            std::slice::from_raw_parts(grown.cast::<u8>().as_ptr().add(1024), 4096 - 1024)
         };
         assert!(check.iter().all(|&b| b == 0), "New region not zeroed");
 
-        unsafe { a.deallocate(grown.as_non_null_ptr(), bigger) };
+        unsafe { a.deallocate(grown.cast::<u8>(), bigger) };
     }
 
     #[test]
@@ -672,20 +675,20 @@ mod tests {
 
         let big = Layout::from_size_align(HUGE_PAGE * 3, 1).unwrap();
         let grown = unsafe {
-            a.grow_zeroed(ptr.as_non_null_ptr(), small, big).expect("grow_zeroed failed")
+            a.grow_zeroed(ptr.cast::<u8>(), small, big).expect("grow_zeroed failed")
         };
 
         // Check that new region past original mapping is zeroed
         let new_start = HUGE_PAGE;
         let check = unsafe {
             std::slice::from_raw_parts(
-                grown.as_non_null_ptr().as_ptr().add(new_start),
+                grown.cast::<u8>().as_ptr().add(new_start),
                 4096,
             )
         };
         assert!(check.iter().all(|&b| b == 0), "New region not zeroed after grow_zeroed");
 
-        unsafe { a.deallocate(grown.as_non_null_ptr(), big) };
+        unsafe { a.deallocate(grown.cast::<u8>(), big) };
     }
 
     /// Classification stability at the heap/mmap boundary: the size a
@@ -715,7 +718,7 @@ mod tests {
             } else {
                 assert_eq!(returned, size, "heap path changed the size");
             }
-            unsafe { a.deallocate(ptr.as_non_null_ptr(), layout) };
+            unsafe { a.deallocate(ptr.cast::<u8>(), layout) };
         }
     }
 

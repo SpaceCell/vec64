@@ -9,12 +9,14 @@
 //! with SIMD processing (e.g. Intel AVX-512).
 //!
 //! See: <https://arrow.apache.org/docs/format/Columnar.html>
-use core::alloc::{AllocError, Allocator, AllocatorNightly, Layout};
+#[cfg(allocator_nightly)]
+use core::alloc::AllocatorNightly;
+use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::NonNull;
 use std::alloc::dealloc;
 use std::ptr::slice_from_raw_parts_mut;
 
-const ALIGN_64: usize = 64;
+pub(crate) const ALIGN_64: usize = 64;
 
 /// # Alloc64
 ///
@@ -74,14 +76,15 @@ fn hint_hugepage(ptr: *mut u8, size: usize) {
 #[inline]
 fn hint_hugepage(_ptr: *mut u8, _size: usize) {}
 
-// Required by `Vec` methods such as `drain` for non-global allocators.
+/// Allows `Vec` to provide its nightly-only methods with this allocator.
+#[cfg(allocator_nightly)]
 impl AllocatorNightly for Alloc64 {}
 
 unsafe impl Allocator for Alloc64 {
     /// Allocates memory with at least 64-byte alignment.
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let layout = align_layout(layout);
+        let layout = layout.align_to(ALIGN_64).map_err(|_| AllocError)?;
         let ptr = unsafe { std::alloc::alloc(layout) };
         NonNull::new(ptr)
             .map(|nn| {
@@ -96,7 +99,7 @@ unsafe impl Allocator for Alloc64 {
     /// Allocates zero-initialised memory with 64-byte alignment.
     #[inline]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let layout = align_layout(layout);
+        let layout = layout.align_to(ALIGN_64).map_err(|_| AllocError)?;
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         NonNull::new(ptr)
             .map(|nn| {
@@ -122,7 +125,7 @@ unsafe impl Allocator for Alloc64 {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        let new = align_layout(new);
+        let new = new.align_to(ALIGN_64).map_err(|_| AllocError)?;
         let raw = unsafe { std::alloc::realloc(ptr.as_ptr(), align_layout(old), new.size()) };
         NonNull::new(raw)
             .map(|nn| {
@@ -165,7 +168,7 @@ unsafe impl Allocator for Alloc64 {
         let new_block = self.allocate_zeroed(new)?;
 
         // Copy old bytes
-        unsafe { core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_block.as_mut_ptr(), old.size()) };
+        unsafe { core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_block.cast::<u8>().as_ptr(), old.size()) };
 
         // Free old block
         unsafe { self.deallocate(ptr, old) };
@@ -185,11 +188,11 @@ mod alloc64_tests {
         let layout = Layout::from_size_align(4096, 1).unwrap();
         let a = Alloc64;
         let ptr = a.allocate(layout).expect("allocate failed");
-        let addr = ptr.as_non_null_ptr().as_ptr() as usize;
+        let addr = ptr.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
         // SAFETY: valid ptr/layout
         unsafe {
-            a.deallocate(ptr.as_non_null_ptr(), layout);
+            a.deallocate(ptr.cast::<u8>(), layout);
         }
     }
 
@@ -198,14 +201,14 @@ mod alloc64_tests {
         let layout = Layout::from_size_align(32, 1).unwrap();
         let a = Alloc64;
         let ptr = a.allocate_zeroed(layout).expect("allocate_zeroed failed");
-        let addr = ptr.as_non_null_ptr().as_ptr() as usize;
+        let addr = ptr.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
         let data =
-            unsafe { std::slice::from_raw_parts(ptr.as_non_null_ptr().as_ptr(), layout.size()) };
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>().as_ptr(), layout.size()) };
         assert!(data.iter().all(|&b| b == 0));
         // SAFETY: valid ptr/layout
         unsafe {
-            a.deallocate(ptr.as_non_null_ptr(), layout);
+            a.deallocate(ptr.cast::<u8>(), layout);
         }
     }
 
@@ -217,21 +220,21 @@ mod alloc64_tests {
 
         let big = Layout::from_size_align(256, 1).unwrap();
         let grown = unsafe {
-            a.grow(ptr.as_non_null_ptr(), layout, big)
+            a.grow(ptr.cast::<u8>(), layout, big)
                 .expect("grow failed")
         };
-        let addr = grown.as_non_null_ptr().as_ptr() as usize;
+        let addr = grown.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
 
         let shrunk = unsafe {
-            a.shrink(grown.as_non_null_ptr(), big, layout)
+            a.shrink(grown.cast::<u8>(), big, layout)
                 .expect("shrink failed")
         };
-        let addr2 = shrunk.as_non_null_ptr().as_ptr() as usize;
+        let addr2 = shrunk.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr2 % 64, 0);
 
         unsafe {
-            a.deallocate(shrunk.as_non_null_ptr(), layout);
+            a.deallocate(shrunk.cast::<u8>(), layout);
         }
     }
 
@@ -243,17 +246,17 @@ mod alloc64_tests {
 
         let bigger = Layout::from_size_align(128, 1).unwrap();
         let grown = unsafe {
-            a.grow_zeroed(ptr.as_non_null_ptr(), layout, bigger)
+            a.grow_zeroed(ptr.cast::<u8>(), layout, bigger)
                 .expect("grow_zeroed failed")
         };
-        let addr = grown.as_non_null_ptr().as_ptr() as usize;
+        let addr = grown.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0);
         // Check new region is zeroed
         let data =
-            unsafe { std::slice::from_raw_parts(grown.as_non_null_ptr().as_ptr(), bigger.size()) };
+            unsafe { std::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), bigger.size()) };
         assert!(data[16..].iter().all(|&b| b == 0));
         unsafe {
-            a.deallocate(grown.as_non_null_ptr(), bigger);
+            a.deallocate(grown.cast::<u8>(), bigger);
         }
     }
 
@@ -263,7 +266,7 @@ mod alloc64_tests {
         for size in [1, 7, 32, 64, 256, 4096] {
             let layout = Layout::from_size_align(size, 1).unwrap();
             let ptr = a.allocate(layout).unwrap();
-            let addr = ptr.as_non_null_ptr().as_ptr() as usize;
+            let addr = ptr.cast::<u8>().as_ptr() as usize;
             assert_eq!(
                 addr % 64,
                 0,
@@ -272,7 +275,7 @@ mod alloc64_tests {
                 size
             );
             unsafe {
-                a.deallocate(ptr.as_non_null_ptr(), layout);
+                a.deallocate(ptr.cast::<u8>(), layout);
             }
         }
     }
@@ -282,10 +285,10 @@ mod alloc64_tests {
         let a = Alloc64;
         let layout = Layout::from_size_align(128, 1).unwrap();
         let ptr = a.allocate_zeroed(layout).unwrap();
-        let addr = ptr.as_non_null_ptr().as_ptr() as usize;
+        let addr = ptr.cast::<u8>().as_ptr() as usize;
         assert_eq!(addr % 64, 0, "Pointer {:#x} not 64-byte aligned", addr);
         unsafe {
-            a.deallocate(ptr.as_non_null_ptr(), layout);
+            a.deallocate(ptr.cast::<u8>(), layout);
         }
     }
 
@@ -295,8 +298,8 @@ mod alloc64_tests {
         let small = Layout::from_size_align(64, 1).unwrap();
         let big = Layout::from_size_align(512, 1).unwrap();
         let ptr = a.allocate(small).unwrap();
-        let grown = unsafe { a.grow(ptr.as_non_null_ptr(), small, big).unwrap() };
-        let addr = grown.as_non_null_ptr().as_ptr() as usize;
+        let grown = unsafe { a.grow(ptr.cast::<u8>(), small, big).unwrap() };
+        let addr = grown.cast::<u8>().as_ptr() as usize;
         assert_eq!(
             addr % 64,
             0,
@@ -304,7 +307,7 @@ mod alloc64_tests {
             addr
         );
         unsafe {
-            a.deallocate(grown.as_non_null_ptr(), big);
+            a.deallocate(grown.cast::<u8>(), big);
         }
     }
 }

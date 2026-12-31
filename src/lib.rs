@@ -44,8 +44,8 @@
 //! needs SharedArrayBuffer support (cross-origin isolation via COOP/COEP headers).
 //! See `wasm-test/` for a complete working example.
 
-#![feature(allocator_ext)]
-#![feature(slice_ptr_get)]
+#![cfg_attr(trusted_len, feature(trusted_len))]
+#![cfg_attr(allocator_nightly, feature(allocator_ext))]
 
 pub mod alloc64;
 #[cfg(feature = "append_only_vec")]
@@ -58,7 +58,7 @@ pub mod page_aligned;
 pub mod vec64;
 
 pub use page_aligned::{PageAligned, page_align_bitmask_step, page_align_t_step};
-pub use vec64::{Vec64, ZeroBits};
+pub use vec64::{Drain, ExtractIf, IntoIter, Splice, TailGuard, Vec64, ZeroBits};
 pub use alloc64::Alloc64;
 #[cfg(feature = "append_only_vec")]
 pub use append_only_vec::AppendOnlyVec;

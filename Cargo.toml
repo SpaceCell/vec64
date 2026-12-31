@@ -2,6 +2,7 @@
 name = "vec64"
 version = "0.5.4"
 edition = "2024"
+rust-version = "1.100"
 description = "High-performance Rust vector type with automatic 64-byte SIMD alignment."
 license = "Apache-2.0"
 repository = "https://github.com/pbower/vec64"
@@ -85,4 +86,8 @@ required-features = ["mmap"]
 
 [[bench]]
 name = "concat"
+harness = false
+
+[[bench]]
+name = "vec_methods"
 harness = false

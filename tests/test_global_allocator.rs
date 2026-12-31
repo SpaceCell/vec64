@@ -57,4 +57,13 @@ mod global_allocator {
             addr,
         );
     }
+
+    #[test]
+    fn sizes_near_the_maximum_return_an_error() {
+        let mut v: Vec<u8> = Vec::new();
+        assert!(v.try_reserve_exact(isize::MAX as usize).is_err());
+        v.push(1);
+        assert!(v.try_reserve_exact(isize::MAX as usize - 1).is_err());
+        assert_eq!(v, [1]);
+    }
 }

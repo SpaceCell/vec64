@@ -13,8 +13,9 @@
 //! `std::alloc::alloc` to avoid infinite recursion through `__rust_alloc`
 //! when installed as the global allocator.
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::ptr::null_mut;
 
-use crate::alloc64::align_layout;
+use crate::alloc64::{ALIGN_64, align_layout};
 
 /// # Alloc64Global
 ///
@@ -55,7 +56,9 @@ pub struct Alloc64Global;
 unsafe impl GlobalAlloc for Alloc64Global {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { System.alloc(align_layout(layout)) }
+        // A null pointer reports sizes that are too large to align.
+        let Ok(layout) = layout.align_to(ALIGN_64) else { return null_mut() };
+        unsafe { System.alloc(layout) }
     }
 
     #[inline]
@@ -65,12 +68,17 @@ unsafe impl GlobalAlloc for Alloc64Global {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        unsafe { System.alloc_zeroed(align_layout(layout)) }
+        let Ok(layout) = layout.align_to(ALIGN_64) else { return null_mut() };
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        unsafe { System.realloc(ptr, align_layout(layout), new_size) }
+        let layout = align_layout(layout);
+        if Layout::from_size_align(new_size, layout.align()).is_err() {
+            return null_mut();
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
