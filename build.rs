@@ -1,13 +1,23 @@
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 const DEFAULT_HUGE_PAGE_BYTES: usize = 256 * 1024;
 const MIN_HUGE_PAGE_BYTES: usize = 4096;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=nightly_traits.rs");
     println!("cargo:rerun-if-env-changed=VEC64_HUGE_PAGE_BYTES");
+
+    // Check compiler support for each unstable trait independently.
+    for name in ["trusted_len", "allocator_nightly"] {
+        println!("cargo:rustc-check-cfg=cfg({name})");
+        if compiler_supports(name) {
+            println!("cargo:rustc-cfg={name}");
+        }
+    }
 
     // Only generate the constant when the mmap feature is enabled;
     // otherwise the mmap_alloc module is not compiled and the file
@@ -39,4 +49,19 @@ fn main() {
         format!("pub(crate) const HUGE_PAGE: usize = {value};\n"),
     )
     .expect("failed to write huge_page.rs");
+}
+
+/// Checks whether Cargo's Rust compiler can compile the trait implementation
+/// selected by `name`.
+fn compiler_supports(name: &str) -> bool {
+    let (Some(rustc), Some(out_dir)) = (env::var_os("RUSTC"), env::var_os("OUT_DIR")) else {
+        return false;
+    };
+    Command::new(rustc)
+        .args(["--edition=2024", "--emit=metadata", "--cfg", name, "nightly_traits.rs", "-o"])
+        .arg(Path::new(&out_dir).join(format!("{name}.rmeta")))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }

@@ -9,8 +9,10 @@
 use std::alloc::{Allocator, Layout, handle_alloc_error};
 use std::borrow::{Borrow, BorrowMut};
 use std::fmt::{Debug, Display, Formatter, Result};
-use std::mem;
+use std::hint::assert_unchecked;
+use std::mem::{self, ManuallyDrop};
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::slice::{Iter, IterMut};
 use std::vec::Vec;
 
@@ -18,6 +20,16 @@ use std::vec::Vec;
 use rayon::iter::{IntoParallelRefIterator, IntoParallelRefMutIterator};
 
 use crate::Vec64Alloc;
+use crate::alloc64::ALIGN_64;
+#[cfg(all(feature = "mmap", target_os = "linux"))]
+use crate::mmap_alloc::uses_mmap;
+
+mod methods;
+mod traits;
+
+use methods::remaining_slice;
+
+pub use methods::{Drain, ExtractIf, Splice, TailGuard};
 
 /// # Vec64
 ///
@@ -39,7 +51,7 @@ use crate::Vec64Alloc;
 /// allocation is guaranteed to be aligned. If you construct a buffer that mixes headers,
 /// metadata, and then Arrow data pages, and you plan to extract or process the Arrow
 /// portion with `Vec64::from_raw_parts` or SIMD at its offset, you must insert your own
-/// zero-byte padding so that the Arrow section’s start falls on a 64-byte boundary.
+/// zero-byte padding so that the Arrow section's start falls on a 64-byte boundary.
 /// Without that manual padding, the middle of the buffer will not be aligned and
 /// unaligned access or unsafe reconstitution may fail or force a reallocation.
 ///
@@ -47,13 +59,40 @@ use crate::Vec64Alloc;
 /// automatically handles such padding, and therefore this is only relevant if you leverage `Vec64` manually.
 ///
 /// ## Notes
-/// - All `Vec` APIs remain available - `Vec64` is a tuple wrapper over `Vec<T, Vec64Alloc>`.
-/// - When passing to APIs expecting a `Vec`, use `.0` to extract the inner `Vec`.
+/// - `Vec64` provides the stable `Vec` methods and selects `Vec64Alloc` internally.
+/// - Use `Vec::from` to convert to `Vec<T, Vec64Alloc>` without copying elements.
 /// - Avoid mixing `Vec` and `Vec64` unless both use the same custom allocator (`Vec64Alloc`).
 /// - Alignment helps with contiguous, stride-friendly access; it does not improve
 ///   temporal locality or benefit random-access patterns.
-#[repr(transparent)]
-pub struct Vec64<T>(pub Vec<T, Vec64Alloc>);
+///
+/// ## Layout
+/// - The fields are always the pointer, length and capacity, in that order, and each is the
+///   size of a pointer. Code built with another compiler or in C can therefore read them in
+///   place.
+/// - The pointer is never null, and is dangling when nothing is allocated.
+/// - Capacity is counted in elements, and is `usize::MAX` for zero-sized elements.
+#[repr(C)]
+pub struct Vec64<T> {
+    ptr: NonNull<T>,
+    len: usize,
+    cap: usize,
+}
+
+// SAFETY: `Vec64` owns its elements, and can be sent whenever `T` can.
+unsafe impl<T: Send> Send for Vec64<T> {}
+// SAFETY: `&Vec64` only provides shared access to the elements.
+unsafe impl<T: Sync> Sync for Vec64<T> {}
+
+impl<T> Drop for Vec64<T> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: the fields describe an allocation from `Vec64Alloc` that this
+        // value owns. `Vec` drops the elements and frees the memory.
+        drop(unsafe {
+            Vec::from_raw_parts_in(self.ptr.as_ptr(), self.len, self.cap, Vec64Alloc::default())
+        });
+    }
+}
 
 /// Marker trait for the number types supported by [`Vec64::zeros`].
 ///
@@ -98,13 +137,17 @@ impl<T: ZeroBits> Vec64<T> {
 
 impl<T> Vec64<T> {
     #[inline]
-    pub fn new() -> Self {
-        Self(Vec::new_in(Vec64Alloc::default()))
+    pub const fn new() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            len: 0,
+            cap: if mem::size_of::<T>() == 0 { usize::MAX } else { 0 },
+        }
     }
 
     #[inline]
     pub fn with_capacity(cap: usize) -> Self {
-        Self(Vec::with_capacity_in(cap, Vec64Alloc::default()))
+        Self::from(Vec::with_capacity_in(cap, Vec64Alloc::default()))
     }
 
     /// Allocates `len` zero-initialised elements without an explicit fill pass.
@@ -129,7 +172,7 @@ impl<T> Vec64<T> {
             let mut v = Self::with_capacity(len);
             // SAFETY: a zero-sized element needs no storage, so every index
             // below `len` is valid, and a zero-length request sets no length.
-            unsafe { v.0.set_len(len) };
+            unsafe { v.set_len(len) };
             return v;
         }
         let layout = Layout::array::<T>(len)
@@ -141,7 +184,7 @@ impl<T> Vec64<T> {
         // SAFETY: `block` came from `alloc` under the layout `Vec` expects for
         // a capacity of `len` elements, and the caller guarantees that zero
         // bits are a valid `T`.
-        Self(unsafe { Vec::from_raw_parts_in(block.cast::<T>().as_ptr(), len, len, alloc) })
+        Self::from(unsafe { Vec::from_raw_parts_in(block.cast::<T>().as_ptr(), len, len, alloc) })
     }
 
     /// Useful when interpreting raw bytes that are buffered
@@ -155,7 +198,7 @@ impl<T> Vec64<T> {
     /// - `buf.capacity() % size_of::<T>() == 0` (to ensure deallocation safety)
     pub unsafe fn from_vec64_u8(buf: Vec64<u8>) -> Vec64<T> {
         let byte_len = buf.len();
-        let byte_cap = buf.0.capacity();
+        let byte_cap = buf.capacity();
         let elem_size = mem::size_of::<T>();
 
         assert!(
@@ -167,7 +210,7 @@ impl<T> Vec64<T> {
             "Capacity must be multiple of element size for safe deallocation"
         );
 
-        let ptr = buf.0.as_ptr() as *mut T;
+        let ptr = buf.as_ptr() as *mut T;
         let len = byte_len / elem_size;
         let cap = byte_cap / elem_size;
 
@@ -175,7 +218,7 @@ impl<T> Vec64<T> {
         mem::forget(buf);
 
         let vec = unsafe { Vec::from_raw_parts_in(ptr, len, cap, Vec64Alloc::default()) };
-        Vec64(vec)
+        Vec64::from(vec)
     }
 
     /// Takes ownership of a raw allocation.
@@ -187,14 +230,14 @@ impl<T> Vec64<T> {
     /// - The memory must not be aliased elsewhere
     #[inline]
     pub unsafe fn from_raw_parts(ptr: *mut T, len: usize, capacity: usize) -> Self {
-        debug_assert_eq!(
-            (ptr as usize) % 64,
-            0,
+        // The pointer is dangling when nothing is allocated.
+        debug_assert!(
+            capacity == 0 || mem::size_of::<T>() == 0 || (ptr as usize) % 64 == 0,
             "Vec64::from_raw_parts: pointer is not 64-byte aligned"
         );
 
         let vec = unsafe { Vec::from_raw_parts_in(ptr, len, capacity, Vec64Alloc::default()) };
-        Self(vec)
+        Self::from(vec)
     }
 
     /// Splits the collection at the given index.
@@ -215,8 +258,19 @@ impl<T> Vec64<T> {
     /// assert_eq!(&vec2[..], &[3, 4, 5]);
     /// ```
     #[inline]
+    #[track_caller]
     pub fn split_off(&mut self, at: usize) -> Self {
-        Vec64(self.0.split_off(at))
+        #[cold]
+        #[inline(never)]
+        #[track_caller]
+        fn assert_failed(at: usize, len: usize) -> ! {
+            panic!("`at` split index (is {at}) should be <= len (is {len})");
+        }
+
+        if at > self.len {
+            assert_failed(at, self.len);
+        }
+        Vec64::from(self.as_custom_vec(|vec| vec.split_off(at)))
     }
 
     /// Removes the elements in the range `[start, end)`, shifting any later
@@ -232,8 +286,8 @@ impl<T> Vec64<T> {
     /// range carries no constraint: a range starting mid-page is handled by
     /// patching the boundary page with a copy of less than one page. The
     /// zero-copy relocation requires Linux 5.7+; older kernels complete
-    /// through an equivalent in-place copy. All other inputs go through
-    /// `Vec::drain`. Capacity is preserved on every path.
+    /// through an equivalent in-place copy. All other inputs shift the tail
+    /// with an in-place copy. Capacity is preserved on every path.
     ///
     /// ## Cross-process safety
     ///
@@ -256,9 +310,9 @@ impl<T> Vec64<T> {
     pub fn delete_range(&mut self, start: usize, end: usize) {
         assert!(start <= end, "Vec64::delete_range: start ({start}) > end ({end})");
         assert!(
-            end <= self.0.len(),
+            end <= self.len(),
             "Vec64::delete_range: end ({end}) > len ({})",
-            self.0.len()
+            self.len()
         );
 
         if start == end {
@@ -266,8 +320,8 @@ impl<T> Vec64<T> {
         }
 
         // Tail delete - drop the suffix in place, no shift required.
-        if end == self.0.len() {
-            self.0.truncate(start);
+        if end == self.len() {
+            self.truncate(start);
             return;
         }
 
@@ -278,13 +332,12 @@ impl<T> Vec64<T> {
             }
         }
 
-        // Fallback path. drain handles drop ordering, panic safety, and the
-        // tail memmove. Capacity is preserved.
-        self.0.drain(start..end);
+        // SAFETY: range validation and the early returns ensure `start < end < len`.
+        unsafe { self.drop_and_shift(start, end) };
     }
 
-    /// mmap fast path for `delete_range`. Returns `true` when the splice
-    /// succeeded; `false` to signal the caller should fall back to `drain`.
+    /// Attempts to delete the range by remapping pages. A return value of
+    /// `false` leaves the vector available for `drop_and_shift`.
     ///
     /// Fires when the allocation is mmap-backed and the deleted byte span is
     /// a whole multiple of the system page size. The position of the range
@@ -296,8 +349,8 @@ impl<T> Vec64<T> {
     /// The tail relocates in two `mremap` steps: onto a scratch mapping with
     /// `MREMAP_DONTUNMAP`, which keeps the source range mapped so the
     /// allocation never contains unmapped holes, then onto its final
-    /// position. Capacity is preserved, matching `drain`, and the vacated
-    /// pages past the new length are handed back to the kernel with
+    /// position. Capacity is preserved, matching `drop_and_shift`, and the
+    /// vacated pages past the new length are handed back to the kernel with
     /// `madvise(MADV_FREE)`. Kernels without `MREMAP_DONTUNMAP` (pre-5.7)
     /// complete through an equivalent in-place copy.
     ///
@@ -319,12 +372,12 @@ impl<T> Vec64<T> {
 
         let elem = size_of::<T>();
         if elem == 0 {
-            // ZSTs don't touch the allocator. The drain fallback handles len bookkeeping.
+            // Zero-sized elements have no allocation to remap.
             return false;
         }
 
-        let len = self.0.len();
-        let cap = self.0.capacity();
+        let len = self.len();
+        let cap = self.capacity();
         let byte_start = start * elem;
         let byte_end = end * elem;
         let byte_len = len * elem;
@@ -338,21 +391,21 @@ impl<T> Vec64<T> {
         // The allocation must actually be mmap-backed. The Cargo features here
         // gate the import path, so this lookup only compiles when mmap_alloc
         // is in the module tree.
-        if !crate::mmap_alloc::uses_mmap(cap * elem) {
+        if !uses_mmap(cap * elem) {
             return false;
         }
 
         // After this point the splice is committed. Every failure mode below
         // completes the delete through an in-place copy, leaving the Vec valid.
 
-        let base = self.0.as_mut_ptr() as *mut u8;
+        let base = self.as_mut_ptr() as *mut u8;
         let new_len = start + (len - end);
 
         // Drop the elements in the deleted middle. set_len lower first so that
         // a panic in T::drop does not leave the tail in scope for double-drop.
         // The tail [end..len) is leaked on panic which is preferable to UB.
         unsafe {
-            self.0.set_len(start);
+            self.set_len(start);
             ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
                 (base as *mut T).add(start),
                 end - start,
@@ -377,7 +430,7 @@ impl<T> Vec64<T> {
             if tail_total <= seam {
                 // The whole tail fits inside the patch; no pages move.
                 unsafe {
-                    self.0.set_len(new_len);
+                    self.set_len(new_len);
                     let used = (new_len * elem).next_multiple_of(page);
                     let mapped_end = byte_len.next_multiple_of(page);
                     if mapped_end > used {
@@ -422,7 +475,7 @@ impl<T> Vec64<T> {
             // Scratch reservation failed. Fall back to an in-place memmove.
             unsafe {
                 ptr::copy(base.add(splice_src), base.add(splice_dst), tail_bytes);
-                self.0.set_len(new_len);
+                self.set_len(new_len);
             }
             return true;
         }
@@ -448,7 +501,7 @@ impl<T> Vec64<T> {
             unsafe {
                 libc::munmap(scratch, tail_mapped);
                 ptr::copy(base.add(splice_src), base.add(splice_dst), tail_bytes);
-                self.0.set_len(new_len);
+                self.set_len(new_len);
             }
             return true;
         }
@@ -467,7 +520,7 @@ impl<T> Vec64<T> {
             unsafe {
                 ptr::copy_nonoverlapping(scratch as *const u8, dst as *mut u8, tail_bytes);
                 libc::munmap(scratch, tail_mapped);
-                self.0.set_len(new_len);
+                self.set_len(new_len);
             }
             return true;
         }
@@ -485,7 +538,7 @@ impl<T> Vec64<T> {
             unsafe {
                 ptr::copy_nonoverlapping(scratch as *const u8, dst as *mut u8, tail_bytes);
                 libc::munmap(scratch, tail_mapped);
-                self.0.set_len(new_len);
+                self.set_len(new_len);
             }
             return true;
         }
@@ -495,7 +548,7 @@ impl<T> Vec64<T> {
         // addresses stay mapped and writable, and the kernel reclaims the
         // physical frames under memory pressure.
         unsafe {
-            self.0.set_len(new_len);
+            self.set_len(new_len);
             let used = (new_len * elem).next_multiple_of(page);
             let mapped_end = byte_len.next_multiple_of(page);
             if mapped_end > used {
@@ -543,7 +596,7 @@ impl<T> Vec64<T> {
             match unsafe { self.try_mremap_append(other) } {
                 None => return,
                 Some(returned) => {
-                    self.0.extend(returned.0);
+                    self.extend(returned);
                     return;
                 }
             }
@@ -551,7 +604,7 @@ impl<T> Vec64<T> {
 
         #[cfg(not(all(feature = "mmap", target_os = "linux")))]
         {
-            self.0.extend(other.0);
+            self.extend(other);
         }
     }
 
@@ -597,10 +650,10 @@ impl<T> Vec64<T> {
             return Some(other);
         }
 
-        let self_len = self.0.len();
-        let self_cap = self.0.capacity();
-        let other_len = other.0.len();
-        let other_cap = other.0.capacity();
+        let self_len = self.len();
+        let self_cap = self.capacity();
+        let other_len = other.len();
+        let other_cap = other.capacity();
 
         if self_cap - self_len < other_len {
             return Some(other);
@@ -624,15 +677,15 @@ impl<T> Vec64<T> {
             return Some(other);
         }
 
-        if !crate::mmap_alloc::uses_mmap(self_cap * elem)
-            || !crate::mmap_alloc::uses_mmap(other_cap * elem)
+        if !uses_mmap(self_cap * elem)
+            || !uses_mmap(other_cap * elem)
         {
             return Some(other);
         }
 
-        let dst_ptr = unsafe { (self.0.as_mut_ptr() as *mut u8).add(dst_offset_bytes) };
+        let dst_ptr = unsafe { (self.as_mut_ptr() as *mut u8).add(dst_offset_bytes) };
 
-        let (src_ptr, _src_len, _src_cap, _src_alloc) = other.0.into_raw_parts_with_allocator();
+        let (src_ptr, _src_len, _src_cap) = other.into_raw_parts();
         let src_ptr_u8 = src_ptr as *mut u8;
 
         let placed = unsafe {
@@ -648,10 +701,10 @@ impl<T> Vec64<T> {
             let recovered = unsafe {
                 Vec::from_raw_parts_in(src_ptr, other_len, other_cap, Vec64Alloc::default())
             };
-            return Some(Vec64(recovered));
+            return Some(Vec64::from(recovered));
         }
 
-        unsafe { self.0.set_len(self_len + other_len) };
+        unsafe { self.set_len(self_len + other_len) };
         None
     }
 }
@@ -661,12 +714,12 @@ impl<T> Vec64<T> {
 impl<T: Sync + Send> Vec64<T> {
     #[inline]
     pub fn par_iter(&self) -> rayon::slice::Iter<'_, T> {
-        self.0.par_iter()
+        self.as_slice().par_iter()
     }
 
     #[inline]
     pub fn par_iter_mut(&mut self) -> rayon::slice::IterMut<'_, T> {
-        self.0.par_iter_mut()
+        self.as_mut_slice().par_iter_mut()
     }
 }
 
@@ -677,8 +730,8 @@ impl<T: Copy> Vec64<T> {
         // SAFETY: allocated enough capacity, and both
         // pointers are non-overlapping.
         unsafe {
-            std::ptr::copy_nonoverlapping(slice.as_ptr(), v.0.as_mut_ptr(), slice.len());
-            v.0.set_len(slice.len());
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), v.as_mut_ptr(), slice.len());
+            v.set_len(slice.len());
         }
         v
     }
@@ -688,7 +741,7 @@ impl<T: Clone> Vec64<T> {
     #[inline]
     pub fn from_slice_clone(slice: &[T]) -> Self {
         let mut v = Self::with_capacity(slice.len());
-        v.0.extend_from_slice(slice);
+        v.extend_from_slice(slice);
         v
     }
 }
@@ -700,35 +753,34 @@ impl<T> Default for Vec64<T> {
 }
 
 impl<T> Deref for Vec64<T> {
-    type Target = Vec<T, Vec64Alloc>;
+    type Target = [T];
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.as_slice()
     }
 }
 
 impl<T> DerefMut for Vec64<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        self.as_mut_slice()
     }
 }
 
 impl<T: Clone> Clone for Vec64<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        // SAFETY: the fields describe a valid `Vec`, which is only read here.
+        // `ManuallyDrop` leaves ownership with `self`.
+        let vec = ManuallyDrop::new(unsafe {
+            Vec::from_raw_parts_in(self.ptr.as_ptr(), self.len, self.cap, Vec64Alloc::default())
+        });
+        Self::from(Vec::clone(&vec))
     }
 }
 
 impl<T: Debug> Debug for Vec64<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        self.0.fmt(f)
-    }
-}
-
-impl<T: PartialEq> PartialEq for Vec64<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.as_slice().fmt(f)
     }
 }
 
@@ -745,12 +797,17 @@ impl<T: Display> Display for Vec64<T> {
     }
 }
 
+/// By-value iterator over the elements of a [`Vec64`].
+///
+/// This alias exposes `std::vec::IntoIter<T, Vec64Alloc>` on stable Rust.
+pub type IntoIter<T> = <Vec<T, Vec64Alloc> as IntoIterator>::IntoIter;
+
 impl<T> IntoIterator for Vec64<T> {
     type Item = T;
-    type IntoIter = std::vec::IntoIter<T, Vec64Alloc>;
+    type IntoIter = IntoIter<T>;
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        self.into_custom_vec().into_iter()
     }
 }
 
@@ -759,7 +816,7 @@ impl<'a, T> IntoIterator for &'a Vec64<T> {
     type IntoIter = Iter<'a, T>;
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+        self.iter()
     }
 }
 impl<'a, T> IntoIterator for &'a mut Vec64<T> {
@@ -767,14 +824,44 @@ impl<'a, T> IntoIterator for &'a mut Vec64<T> {
     type IntoIter = IterMut<'a, T>;
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter_mut()
+        self.iter_mut()
+    }
+}
+
+/// Returns `true` if the bounds of a size hint do not establish an exact length.
+///
+/// A `TrustedLen` iterator reports equal bounds, or `(usize::MAX, None)`
+/// when its length exceeds `usize::MAX`. This check can rule out that
+/// specialisation. An exact hint alone does not establish `TrustedLen`.
+#[inline]
+fn has_unknown_length(lower: usize, upper: Option<usize>) -> bool {
+    match upper {
+        Some(upper) => upper != lower,
+        None => lower != usize::MAX,
     }
 }
 
 impl<T> Extend<T> for Vec64<T> {
     #[inline]
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        self.0.extend(iter)
+        let iter = iter.into_iter();
+        let (lower, upper) = iter.size_hint();
+        if remaining_slice(&iter).is_some() {
+            self.append_elements(iter);
+            return;
+        }
+        if has_unknown_length(lower, upper) {
+            self.extend_desugared(iter);
+            return;
+        }
+        if lower <= self.cap - self.len {
+            // Preserve the spare-capacity check when inlining `Vec::extend`.
+            // SAFETY: the branch establishes the asserted inequality.
+            unsafe { assert_unchecked(lower <= self.cap - self.len) };
+            self.as_custom_vec(|vec| vec.extend(iter));
+            return;
+        }
+        self.as_custom_vec(|vec| vec.extend(iter))
     }
 }
 
@@ -782,36 +869,67 @@ impl<T> FromIterator<T> for Vec64<T> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let iterator = iter.into_iter();
-        let mut v = if let Some(exact) = iterator.size_hint().1 {
-            Vec::with_capacity_in(exact, Vec64Alloc::default())
-        } else {
-            Vec::with_capacity_in(iterator.size_hint().0, Vec64Alloc::default())
-        };
+        let (lower, upper) = iterator.size_hint();
+        let capacity = upper.unwrap_or(lower);
+        if has_unknown_length(lower, upper) {
+            let mut v = Self::with_capacity(capacity);
+            v.extend_desugared(iterator);
+            return v;
+        }
+        if remaining_slice(&iterator).is_some() {
+            let mut v = Self::with_capacity(capacity);
+            v.append_elements(iterator);
+            return v;
+        }
+        let mut v = Vec::with_capacity_in(capacity, Vec64Alloc::default());
         v.extend(iterator);
-        Self(v)
+        Self::from(v)
     }
 }
 
 impl<T> From<Vec<T, Vec64Alloc>> for Vec64<T> {
     #[inline]
     fn from(v: Vec<T, Vec64Alloc>) -> Self {
-        Self(v)
+        let mut v = ManuallyDrop::new(v);
+        // SAFETY: the pointer of a `Vec` is never null.
+        let ptr = unsafe { NonNull::new_unchecked(v.as_mut_ptr()) };
+        Self { ptr, len: v.len(), cap: v.capacity() }
     }
 }
 
 impl<T> From<Vec64<T>> for Vec<T, Vec64Alloc> {
     #[inline]
     fn from(v: Vec64<T>) -> Self {
-        v.0
+        v.into_custom_vec()
     }
 }
 
+/// Reuses the memory of the `Vec` when `T` is aligned to at least 64 bytes, as
+/// the alignment and allocator then match those of `Vec64`. The elements are
+/// moved into a new allocation otherwise.
+///
+/// With the `mmap` feature on Linux, sizes that `MAllocPg64` places in a memory
+/// mapping are always moved.
 impl<T> From<Vec<T>> for Vec64<T> {
     #[inline]
     fn from(v: Vec<T>) -> Self {
+        if mem::align_of::<T>() >= ALIGN_64 {
+            #[cfg(all(feature = "mmap", target_os = "linux"))]
+            let same_allocator = !uses_mmap(v.capacity() * mem::size_of::<T>());
+            #[cfg(not(all(feature = "mmap", target_os = "linux")))]
+            let same_allocator = true;
+
+            if same_allocator {
+                let mut v = ManuallyDrop::new(v);
+                // SAFETY: the memory came from the global allocator with the
+                // layout of `[T; capacity]`. `Vec64Alloc` uses the same
+                // allocator and layout for this alignment and size.
+                return unsafe { Self::from_raw_parts(v.as_mut_ptr(), v.len(), v.capacity()) };
+            }
+        }
         let mut vec = Vec::with_capacity_in(v.len(), Vec64Alloc::default());
         vec.extend(v);
-        Self(vec)
+        Self::from(vec)
     }
 }
 
@@ -823,33 +941,65 @@ where
     fn from(s: &[T]) -> Self {
         let mut v = Vec::with_capacity_in(s.len(), Vec64Alloc::default());
         v.extend_from_slice(s);
-        Self(v)
+        Self::from(v)
+    }
+}
+
+/// Moves the elements of an array into a new allocation.
+impl<T, const N: usize> From<[T; N]> for Vec64<T> {
+    #[inline]
+    fn from(array: [T; N]) -> Self {
+        let mut v = Self::with_capacity(N);
+        let array = ManuallyDrop::new(array);
+        // SAFETY: the capacity is at least `N`, and the allocations do not overlap.
+        // `ManuallyDrop` leaves the vector as the only owner of the elements.
+        unsafe {
+            std::ptr::copy_nonoverlapping(array.as_ptr(), v.as_mut_ptr(), N);
+            v.set_len(N);
+        }
+        v
+    }
+}
+
+/// Clones the elements of an array into a new allocation.
+impl<T: Clone, const N: usize> From<&[T; N]> for Vec64<T> {
+    #[inline]
+    fn from(array: &[T; N]) -> Self {
+        Self::from(array.as_slice())
+    }
+}
+
+/// Clones the elements of an array into a new allocation.
+impl<T: Clone, const N: usize> From<&mut [T; N]> for Vec64<T> {
+    #[inline]
+    fn from(array: &mut [T; N]) -> Self {
+        Self::from(array.as_slice())
     }
 }
 
 impl<T> AsRef<[T]> for Vec64<T> {
     #[inline]
     fn as_ref(&self) -> &[T] {
-        self.0.as_ref()
+        self.as_slice()
     }
 }
 impl<T> AsMut<[T]> for Vec64<T> {
     #[inline]
     fn as_mut(&mut self) -> &mut [T] {
-        self.0.as_mut()
+        self.as_mut_slice()
     }
 }
 
 impl<T> Borrow<[T]> for Vec64<T> {
     #[inline]
     fn borrow(&self) -> &[T] {
-        self.0.borrow()
+        self.as_slice()
     }
 }
 impl<T> BorrowMut<[T]> for Vec64<T> {
     #[inline]
     fn borrow_mut(&mut self) -> &mut [T] {
-        self.0.borrow_mut()
+        self.as_mut_slice()
     }
 }
 
@@ -860,13 +1010,13 @@ impl<T> BorrowMut<[T]> for Vec64<T> {
 impl std::io::Write for Vec64<u8> {
     #[inline]
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.extend_from_slice(data);
+        self.extend_from_slice(data);
         Ok(data.len())
     }
 
     #[inline]
     fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        self.0.extend_from_slice(data);
+        self.extend_from_slice(data);
         Ok(())
     }
 
@@ -886,13 +1036,13 @@ macro_rules! vec64 {
 
         // Fill the buffer in one shot.
         let fill = if $elem { 0xFFu8 } else { 0u8 };
-        v.0.resize(byte_len, fill);
+        v.resize(byte_len, fill);
 
         // Clear padding bits when fill == 1 and len is not a multiple of 8.
         if $elem && (len & 7) != 0 {
             let mask  = (1u8 << (len & 7)) - 1;
             let last  = byte_len - 1;
-            v.0[last] &= mask;
+            v[last] &= mask;
         }
         v
     }};
@@ -900,10 +1050,10 @@ macro_rules! vec64 {
     // Bool: list form
     (bool $($x:expr),+ $(,)?) => {{
         // Count elements at macro-expansion time.
-        let len: usize = 0 $(+ { let _ = &$x; 1 })*;
+        let len: usize = [$(stringify!($x)),+].len();
         let byte_len   = (len + 7) / 8;
         let mut v      = $crate::Vec64::<u8>::with_capacity(byte_len);
-        v.0.resize(byte_len, 0);
+        v.resize(byte_len, 0);
 
         // Sequentially set bits - no reallocations.
         let mut _idx = 0usize;
@@ -911,7 +1061,7 @@ macro_rules! vec64 {
             if $x {
                 let byte_idx = _idx / 8;
                 let bit_idx = _idx % 8;
-                v.0[byte_idx] |= 1u8 << bit_idx;
+                v[byte_idx] |= 1u8 << bit_idx;
             }
             _idx += 1;
         )+
@@ -925,12 +1075,12 @@ macro_rules! vec64 {
 
     ($elem:expr; $n:expr) => {{
         let mut v = $crate::Vec64::with_capacity($n);
-        v.0.resize($n, $elem);
+        v.resize($n, $elem);
         v
     }};
 
     ($($x:expr),+ $(,)?) => {{
-        let mut v = $crate::Vec64::with_capacity(0 $(+ { let _ = &$x; 1 })*);
+        let mut v = $crate::Vec64::with_capacity([$(stringify!($x)),+].len());
         $(v.push($x);)+
         v
     }};
@@ -985,7 +1135,7 @@ mod tests {
         assert_eq!(v.len(), 0);
         assert!(v.capacity() >= 32);
         // Underlying allocation must be 64-byte aligned
-        assert_eq!(v.0.as_ptr() as usize % 64, 0);
+        assert_eq!(v.as_ptr() as usize % 64, 0);
     }
 
     #[test]
@@ -1090,14 +1240,14 @@ mod tests {
     #[test]
     fn test_into_std_vec() {
         let v = vec64![7, 8, 9];
-        let std_v: Vec<_> = v.0.clone().to_vec();
+        let std_v: Vec<_> = v.clone().to_vec();
         assert_eq!(std_v, vec![7, 8, 9]);
     }
 
     #[test]
     fn test_alignment_is_64() {
         let v: Vec64<u8> = Vec64::with_capacity(32);
-        assert_eq!(v.0.as_ptr() as usize % 64, 0);
+        assert_eq!(v.as_ptr() as usize % 64, 0);
     }
 
     #[test]

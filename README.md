@@ -2,7 +2,7 @@
 
 A Rust vector with a 64-byte-aligned allocation, designed for SIMD and high-performance data processing.
 
-> **Requires nightly Rust.**
+> **Requires Rust 1.100 or later.**
 
 ## Overview
 
@@ -16,7 +16,7 @@ Alignment applies to the start of the allocation. Actual SIMD performance still 
 
 ```toml
 [dependencies]
-vec64 = "0.4"
+vec64 = "0.6"
 ```
 
 ## Usage
@@ -32,7 +32,19 @@ let values = vec64![1, 2, 3, 4, 5];
 let values = Vec64::from_slice(&[1, 2, 3]);
 ```
 
-`Vec64` supports the standard vector operations needed for allocation, mutation, iteration and indexed access.
+`Vec64` provides the stable methods of `Vec` with the same names and signatures.
+
+## Layout
+
+`Vec64<T>` is `#[repr(C)]`, and stores its pointer, length and capacity in that order. Code built with another compiler, or written in C, can read a `Vec64` in place:
+
+```c
+struct vec64_f64 {
+    const double *ptr;
+    size_t len;
+    size_t cap;
+};
+```
 
 ## License
 
