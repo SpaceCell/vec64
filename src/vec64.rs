@@ -276,7 +276,7 @@ impl<T> Vec64<T> {
         if at > self.len {
             assert_failed(at, self.len);
         }
-        Vec64::from(self.with_std_vec(|vec| vec.split_off(at)))
+        Vec64::from(self.edit_as_vec(|vec| vec.split_off(at)))
     }
 
     /// Removes the elements in the range `[start, end)`, shifting any later
@@ -871,10 +871,10 @@ impl<T> Extend<T> for Vec64<T> {
             // as std does not have to grow it.
             // SAFETY: the condition above ensures that the capacity is sufficient.
             unsafe { assert_unchecked(lower <= self.cap - self.len) };
-            self.with_std_vec(|vec| vec.extend(iter));
+            self.edit_as_vec(|vec| vec.extend(iter));
             return;
         }
-        self.with_std_vec(|vec| vec.extend(iter))
+        self.edit_as_vec(|vec| vec.extend(iter))
     }
 }
 
