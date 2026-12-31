@@ -6,7 +6,7 @@
 //! ## Details
 //! - Element access, `push` and `pop` operate on the fields of `Vec64`.
 //! - Most other methods run std's own implementation through
-//!   `edit_as_vec`.
+//!   `as_custom_vec`.
 //!   Methods that add elements reserve the space first, which lets the compiler
 //!   keep the `Vec` in registers when it does not have to grow.
 //! - `drain` returns std's `vec::IntoIter` over the drained elements in place.
@@ -34,12 +34,12 @@ const LOOP_COPY_MIN: usize = 128 * 1024;
 
 /// Counts elements in a local variable, and sets the length of a vector when
 /// dropped, including while unwinding.
-pub(super) struct LengthGuard<'a> {
+pub(super) struct SetLenOnDrop<'a> {
     pub(super) target: &'a mut usize,
     pub(super) len: usize,
 }
 
-impl Drop for LengthGuard<'_> {
+impl Drop for SetLenOnDrop<'_> {
     #[inline]
     fn drop(&mut self) {
         *self.target = self.len;
@@ -82,7 +82,7 @@ fn resolve_range<R: RangeBounds<usize>>(range: R, len: usize) -> Range<usize> {
 }
 
 impl<T> Vec64<T> {
-    /// Runs `operation` on the contents as a std `Vec`.
+    /// Runs `operation` on the contents as a `Vec` that uses `Vec64Alloc`.
     ///
     /// The pointer, length and capacity are written back afterwards, including
     /// while unwinding. A panic in a user closure or in an element's destructor
@@ -92,7 +92,7 @@ impl<T> Vec64<T> {
     /// The pointer and capacity are only written if they changed. The compiler
     /// removes the comparison and both writes from code that cannot reallocate.
     #[inline]
-    pub(super) fn edit_as_vec<R>(
+    pub(super) fn as_custom_vec<R>(
         &mut self,
         operation: impl FnOnce(&mut Vec<T, Vec64Alloc>) -> R,
     ) -> R {
@@ -197,11 +197,11 @@ impl<T> Vec64<T> {
     /// The allocation grows by the remaining size hint each time it is full, which
     /// matches the capacity that std's `Vec` reaches.
     #[inline]
-    pub(super) fn extend_one_by_one<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+    pub(super) fn extend_desugared<I: Iterator<Item = T>>(&mut self, mut iter: I) {
         loop {
             // Fill the spare capacity, which has a fixed end.
             let (ptr, cap) = (self.ptr.as_ptr(), self.cap);
-            let mut guard = LengthGuard { len: self.len, target: &mut self.len };
+            let mut guard = SetLenOnDrop { len: self.len, target: &mut self.len };
             while guard.len < cap {
                 let Some(element) = iter.next() else {
                     return;
@@ -228,7 +228,7 @@ impl<T> Vec64<T> {
     /// Appends the elements of an iterator that [`remaining_slice`] recognises,
     /// and does nothing for any other iterator.
     #[inline]
-    pub(super) fn extend_from_contiguous<I: Iterator<Item = T>>(&mut self, iter: I) {
+    pub(super) fn append_elements<I: Iterator<Item = T>>(&mut self, iter: I) {
         let Some(source) = remaining_slice(&iter) else {
             return;
         };
@@ -236,7 +236,7 @@ impl<T> Vec64<T> {
         // SAFETY: the length is less than or equal to the capacity.
         unsafe { self.reserve_from(self.len, count) };
         if is_drain::<T, I>() && count * mem::size_of::<T>() >= LOOP_COPY_MIN {
-            self.extend_with_loop(iter);
+            self.append_elements_in_loop(iter);
             return;
         }
         // SAFETY: the source elements are initialised, and there is space for them
@@ -254,13 +254,13 @@ impl<T> Vec64<T> {
     ///
     /// A separate function allows the compiler to inline the path for small sizes.
     #[inline(never)]
-    fn extend_with_loop<I: Iterator<Item = T>>(&mut self, iter: I) {
-        self.edit_as_vec(|vec| vec.extend(iter.map(|element| element)));
+    fn append_elements_in_loop<I: Iterator<Item = T>>(&mut self, iter: I) {
+        self.as_custom_vec(|vec| vec.extend(iter.map(|element| element)));
     }
 
-    /// Converts into a std `Vec` that owns the same allocation.
+    /// Converts into a `Vec` that uses `Vec64Alloc`, without copying the elements.
     #[inline]
-    pub(super) fn into_std_vec(self) -> Vec<T, Vec64Alloc> {
+    pub(super) fn into_custom_vec(self) -> Vec<T, Vec64Alloc> {
         let (ptr, len, cap) = self.into_raw_parts();
         // SAFETY: ownership of the allocation moves from `self` to the `Vec`,
         // and the allocator is the one that `Vec64` uses.
@@ -484,7 +484,7 @@ impl<T> Vec64<T> {
     #[inline]
     pub fn reserve_exact(&mut self, additional: usize) {
         if additional > self.cap - self.len {
-            self.edit_as_vec(|vec| vec.reserve_exact(additional));
+            self.as_custom_vec(|vec| vec.reserve_exact(additional));
         }
     }
 
@@ -495,7 +495,7 @@ impl<T> Vec64<T> {
         if additional <= self.cap - self.len {
             return Ok(());
         }
-        self.edit_as_vec(|vec| vec.try_reserve(additional))
+        self.as_custom_vec(|vec| vec.try_reserve(additional))
     }
 
     /// Reserves capacity as [`Vec64::reserve_exact`] does, and returns an error
@@ -505,14 +505,14 @@ impl<T> Vec64<T> {
         if additional <= self.cap - self.len {
             return Ok(());
         }
-        self.edit_as_vec(|vec| vec.try_reserve_exact(additional))
+        self.as_custom_vec(|vec| vec.try_reserve_exact(additional))
     }
 
     /// Reduces the capacity to the length.
     #[inline]
     pub fn shrink_to_fit(&mut self) {
         if self.cap > self.len {
-            self.edit_as_vec(|vec| vec.shrink_to_fit());
+            self.as_custom_vec(|vec| vec.shrink_to_fit());
         }
     }
 
@@ -520,13 +520,13 @@ impl<T> Vec64<T> {
     #[inline]
     pub fn shrink_to(&mut self, min_capacity: usize) {
         if self.cap > min_capacity {
-            self.edit_as_vec(|vec| vec.shrink_to(min_capacity));
+            self.as_custom_vec(|vec| vec.shrink_to(min_capacity));
         }
     }
 
     /// Converts into a boxed slice, discarding any unused capacity.
     pub fn into_boxed_slice(self) -> Box<[T], Vec64Alloc> {
-        self.into_std_vec().into_boxed_slice()
+        self.into_custom_vec().into_boxed_slice()
     }
 
     /// Leaks the vector and returns a mutable reference to its elements.
@@ -581,7 +581,7 @@ impl<T> Vec64<T> {
         if index >= self.len {
             assert_failed(index, self.len);
         }
-        self.edit_as_vec(|vec| vec.swap_remove(index))
+        self.as_custom_vec(|vec| vec.swap_remove(index))
     }
 
     /// Inserts an element at `index`, shifting later elements to the right.
@@ -602,7 +602,7 @@ impl<T> Vec64<T> {
             assert_failed(index, self.len);
         }
         self.reserve_room(1);
-        self.edit_as_vec(|vec| vec.insert(index, element));
+        self.as_custom_vec(|vec| vec.insert(index, element));
     }
 
     /// Inserts an element at `index` and returns a mutable reference to it.
@@ -635,7 +635,7 @@ impl<T> Vec64<T> {
         if index >= self.len {
             assert_failed(index, self.len);
         }
-        self.edit_as_vec(|vec| vec.remove(index))
+        self.as_custom_vec(|vec| vec.remove(index))
     }
 
     /// Retains the elements for which `f` returns `true`, in order.
@@ -643,7 +643,7 @@ impl<T> Vec64<T> {
     where
         F: FnMut(&T) -> bool,
     {
-        self.edit_as_vec(|vec| vec.retain(f));
+        self.as_custom_vec(|vec| vec.retain(f));
     }
 
     /// Retains the elements for which `f` returns `true`, in order, with
@@ -652,7 +652,7 @@ impl<T> Vec64<T> {
     where
         F: FnMut(&mut T) -> bool,
     {
-        self.edit_as_vec(|vec| vec.retain_mut(f));
+        self.as_custom_vec(|vec| vec.retain_mut(f));
     }
 
     /// Removes consecutive elements that resolve to the same key.
@@ -662,7 +662,7 @@ impl<T> Vec64<T> {
         F: FnMut(&mut T) -> K,
         K: PartialEq,
     {
-        self.edit_as_vec(|vec| vec.dedup_by_key(key));
+        self.as_custom_vec(|vec| vec.dedup_by_key(key));
     }
 
     /// Removes consecutive elements for which `same_bucket` returns `true`.
@@ -673,7 +673,7 @@ impl<T> Vec64<T> {
     where
         F: FnMut(&mut T, &mut T) -> bool,
     {
-        self.edit_as_vec(|vec| vec.dedup_by(same_bucket));
+        self.as_custom_vec(|vec| vec.dedup_by(same_bucket));
     }
 
     /// Moves all elements of `other` to the end of this vector, leaving `other`
@@ -681,7 +681,7 @@ impl<T> Vec64<T> {
     #[inline]
     pub fn append(&mut self, other: &mut Self) {
         self.reserve_room(other.len);
-        self.edit_as_vec(|vec| other.edit_as_vec(|other| vec.append(other)));
+        self.as_custom_vec(|vec| other.as_custom_vec(|other| vec.append(other)));
     }
 
     /// Resizes to `new_len` elements, using `f` to create any new ones.
@@ -692,7 +692,7 @@ impl<T> Vec64<T> {
     {
         if new_len > self.len {
             self.reserve_room(new_len - self.len);
-            self.edit_as_vec(|vec| vec.resize_with(new_len, f));
+            self.as_custom_vec(|vec| vec.resize_with(new_len, f));
         } else {
             self.truncate(new_len);
         }
@@ -839,7 +839,7 @@ impl<T: Clone> Vec64<T> {
     pub fn resize(&mut self, new_len: usize, value: T) {
         if new_len > self.len {
             self.reserve_room(new_len - self.len);
-            self.edit_as_vec(|vec| vec.resize(new_len, value));
+            self.as_custom_vec(|vec| vec.resize(new_len, value));
         } else {
             self.truncate(new_len);
         }
@@ -849,7 +849,7 @@ impl<T: Clone> Vec64<T> {
     #[inline]
     pub fn extend_from_slice(&mut self, other: &[T]) {
         self.reserve_room(other.len());
-        self.edit_as_vec(|vec| vec.extend_from_slice(other));
+        self.as_custom_vec(|vec| vec.extend_from_slice(other));
     }
 
     /// Clones the elements in the range `src` to the end of the vector.
@@ -865,7 +865,7 @@ impl<T: Clone> Vec64<T> {
     {
         let range = resolve_range(src, self.len);
         self.reserve_room(range.len());
-        self.edit_as_vec(|vec| vec.extend_from_within(range));
+        self.as_custom_vec(|vec| vec.extend_from_within(range));
     }
 }
 
@@ -873,7 +873,7 @@ impl<T: PartialEq> Vec64<T> {
     /// Removes consecutive repeated elements.
     #[inline]
     pub fn dedup(&mut self) {
-        self.edit_as_vec(|vec| vec.dedup());
+        self.as_custom_vec(|vec| vec.dedup());
     }
 }
 
@@ -885,7 +885,7 @@ impl<T, const N: usize> Vec64<[T; N]> {
     /// Panics if the resulting length overflows a `usize`, which is only
     /// possible for zero-sized elements.
     pub fn into_flattened(self) -> Vec64<T> {
-        Vec64::from(self.into_std_vec().into_flattened())
+        Vec64::from(self.into_custom_vec().into_flattened())
     }
 }
 

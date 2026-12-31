@@ -276,7 +276,7 @@ impl<T> Vec64<T> {
         if at > self.len {
             assert_failed(at, self.len);
         }
-        Vec64::from(self.edit_as_vec(|vec| vec.split_off(at)))
+        Vec64::from(self.as_custom_vec(|vec| vec.split_off(at)))
     }
 
     /// Removes the elements in the range `[start, end)`, shifting any later
@@ -819,7 +819,7 @@ impl<T> IntoIterator for Vec64<T> {
     type IntoIter = IntoIter<T>;
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.into_std_vec().into_iter()
+        self.into_custom_vec().into_iter()
     }
 }
 
@@ -859,11 +859,11 @@ impl<T> Extend<T> for Vec64<T> {
         let iter = iter.into_iter();
         let (lower, upper) = iter.size_hint();
         if remaining_slice(&iter).is_some() {
-            self.extend_from_contiguous(iter);
+            self.append_elements(iter);
             return;
         }
         if has_unknown_length(lower, upper) {
-            self.extend_one_by_one(iter);
+            self.extend_desugared(iter);
             return;
         }
         if lower <= self.cap - self.len {
@@ -871,10 +871,10 @@ impl<T> Extend<T> for Vec64<T> {
             // as std does not have to grow it.
             // SAFETY: the condition above ensures that the capacity is sufficient.
             unsafe { assert_unchecked(lower <= self.cap - self.len) };
-            self.edit_as_vec(|vec| vec.extend(iter));
+            self.as_custom_vec(|vec| vec.extend(iter));
             return;
         }
-        self.edit_as_vec(|vec| vec.extend(iter))
+        self.as_custom_vec(|vec| vec.extend(iter))
     }
 }
 
@@ -886,12 +886,12 @@ impl<T> FromIterator<T> for Vec64<T> {
         let capacity = upper.unwrap_or(lower);
         if has_unknown_length(lower, upper) {
             let mut v = Self::with_capacity(capacity);
-            v.extend_one_by_one(iterator);
+            v.extend_desugared(iterator);
             return v;
         }
         if remaining_slice(&iterator).is_some() {
             let mut v = Self::with_capacity(capacity);
-            v.extend_from_contiguous(iterator);
+            v.append_elements(iterator);
             return v;
         }
         let mut v = Vec::with_capacity_in(capacity, Vec64Alloc::default());
@@ -913,7 +913,7 @@ impl<T> From<Vec<T, Vec64Alloc>> for Vec64<T> {
 impl<T> From<Vec64<T>> for Vec<T, Vec64Alloc> {
     #[inline]
     fn from(v: Vec64<T>) -> Self {
-        v.into_std_vec()
+        v.into_custom_vec()
     }
 }
 

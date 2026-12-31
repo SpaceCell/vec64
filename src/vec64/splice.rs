@@ -9,7 +9,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use super::Vec64;
-use super::methods::LengthGuard;
+use super::methods::SetLenOnDrop;
 
 /// Iterator over the elements removed by [`Vec64::splice`].
 ///
@@ -143,7 +143,7 @@ impl<T> RemovedRange<'_, T> {
         let base = vec.as_mut_ptr();
         // The guard retains the replacements written before any panic in
         // `replace_with`.
-        let mut guard = LengthGuard { len: vec.len, target: &mut vec.len };
+        let mut guard = SetLenOnDrop { len: vec.len, target: &mut vec.len };
         while guard.len < self.tail_start {
             let Some(element) = replace_with.next() else {
                 return false;
@@ -255,9 +255,9 @@ impl<T> Drop for RemovedRange<'_, T> {
     fn drop(&mut self) {
         /// Moves the tail into place and restores the length, including while
         /// unwinding.
-        struct RestoreTail<'r, 'a, T>(&'r mut RemovedRange<'a, T>);
+        struct DropGuard<'r, 'a, T>(&'r mut RemovedRange<'a, T>);
 
-        impl<T> Drop for RestoreTail<'_, '_, T> {
+        impl<T> Drop for DropGuard<'_, '_, T> {
             fn drop(&mut self) {
                 if self.0.tail_len == 0 {
                     return;
@@ -296,7 +296,7 @@ impl<T> Drop for RemovedRange<'_, T> {
             return;
         }
 
-        let _guard = RestoreTail(self);
+        let _guard = DropGuard(self);
 
         if remaining == 0 {
             return;
