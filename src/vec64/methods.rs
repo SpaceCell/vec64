@@ -85,9 +85,8 @@ impl<T> Vec64<T> {
     /// Runs `operation` on the contents as a `Vec` that uses `Vec64Alloc`.
     ///
     /// The pointer, length and capacity are written back afterwards, including
-    /// while unwinding. A panic in a user closure or in an element's destructor
-    /// therefore leaves the `Vec64` in the state that `Vec` documents for the same
-    /// panic.
+    /// while unwinding. After a panic in a user closure or an element's destructor,
+    /// the state is therefore the one that `Vec` documents.
     ///
     /// The pointer and capacity are only written if they changed. The compiler
     /// removes the comparison and both writes from code that cannot reallocate.
@@ -241,8 +240,8 @@ impl<T> Vec64<T> {
         }
         // SAFETY: the source elements are initialised, and there is space for them
         // after the current length. `iter` has exclusive access to its memory,
-        // which is therefore separate from this vector. The iterator gives up the
-        // elements below, and nothing can unwind before that.
+        // which is therefore separate from this vector. The elements are released from
+        // `iter` below, and nothing can unwind before that.
         unsafe {
             ptr::copy_nonoverlapping(source, self.ptr.as_ptr().add(self.len), count);
             self.len += count;
@@ -252,7 +251,7 @@ impl<T> Vec64<T> {
 
     /// Appends the elements of a large drain with std's element loop.
     ///
-    /// A separate function allows the compiler to inline the path for small sizes.
+    /// Kept separate to allow the compiler to inline the path for small sizes.
     #[inline(never)]
     fn append_elements_in_loop<I: Iterator<Item = T>>(&mut self, iter: I) {
         self.as_custom_vec(|vec| vec.extend(iter.map(|element| element)));
@@ -433,8 +432,7 @@ impl<T> Vec64<T> {
     /// Panics if the new capacity exceeds `isize::MAX` bytes.
     #[inline]
     pub fn push(&mut self, value: T) {
-        // The local copy tells the compiler that `grow_one` does not change the
-        // length.
+        // Use a local copy, as `grow_one` does not change the length.
         let len = self.len;
         if len == self.cap {
             // SAFETY: the condition above is the requirement of `grow_one`.
@@ -889,7 +887,7 @@ impl<T, const N: usize> Vec64<[T; N]> {
     }
 }
 
-// The layout is relied on by other compilers and by C.
+// Compile-time checks for the layout that C and other compilers rely on.
 const _: () = {
     assert!(mem::size_of::<Vec64<u8>>() == 3 * mem::size_of::<usize>());
     assert!(mem::align_of::<Vec64<u8>>() == mem::align_of::<usize>());

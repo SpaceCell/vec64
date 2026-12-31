@@ -84,9 +84,9 @@ pub struct Vec64<T> {
     cap: usize,
 }
 
-// SAFETY: `Vec64` owns its elements, and is as safe to send as they are.
+// SAFETY: `Vec64` owns its elements, and can be sent whenever `T` can.
 unsafe impl<T: Send> Send for Vec64<T> {}
-// SAFETY: a shared `Vec64` only provides shared access to its elements.
+// SAFETY: `&Vec64` only provides shared access to the elements.
 unsafe impl<T: Sync> Sync for Vec64<T> {}
 
 impl<T> Drop for Vec64<T> {
@@ -840,7 +840,7 @@ impl<'a, T> IntoIterator for &'a mut Vec64<T> {
     }
 }
 
-/// Returns `true` if a size hint does not give an exact length.
+/// Returns `true` if the bounds of a size hint do not establish an exact length.
 ///
 /// std has faster paths for iterators that implement the unstable `TrustedLen`
 /// trait, which requires equal bounds, or a lower bound of `usize::MAX` if the

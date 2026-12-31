@@ -49,7 +49,7 @@ pub struct TailGuard<'a, T> {
 // SAFETY: the guard has exclusive access to the source vector for `'a`, and
 // sending it moves access to the elements in the tail.
 unsafe impl<T: Send> Send for TailGuard<'_, T> {}
-// SAFETY: a shared guard provides no access to the source vector.
+// SAFETY: `&TailGuard` provides no access to the source vector.
 unsafe impl<T: Sync> Sync for TailGuard<'_, T> {}
 
 // SAFETY: `allocate` never succeeds, and the block from the equivalent
@@ -70,8 +70,8 @@ impl<T> Drop for TailGuard<'_, T> {
     fn drop(&mut self) {
         // SAFETY: the source vector is exclusively borrowed for `'a`. The tail is
         // initialised, and everything between the length and the tail has been
-        // moved out or dropped, because users of an allocator give up its memory
-        // before dropping it.
+        // moved out or dropped, as collections release their memory before dropping
+        // their allocator.
         unsafe {
             let vec = self.vec.as_mut();
             let start = vec.len;

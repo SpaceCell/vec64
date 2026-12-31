@@ -87,8 +87,8 @@ impl<I: Iterator> ExactSizeIterator for Splice<'_, I> {}
 impl<I: Iterator> Drop for Splice<'_, I> {
     fn drop(&mut self) {
         self.drain.by_ref().for_each(drop);
-        // The vector can reallocate below. An empty slice replaces the iterator
-        // and prevents it from referring to freed memory.
+        // Replace the iterator with an empty slice, as the vector can reallocate
+        // below and free the memory that it refers to.
         self.drain.iter = [].iter();
 
         // SAFETY: the vector is exclusively borrowed by `drain`, and every
@@ -135,14 +135,13 @@ impl<T> RemovedRange<'_, T> {
     /// replacements ran out first.
     ///
     /// # Safety
-    /// Every element between the length of the vector and the tail must have
+    /// All elements between the length of the vector and the tail must have
     /// been moved out.
     unsafe fn fill<I: Iterator<Item = T>>(&mut self, replace_with: &mut I) -> bool {
         // SAFETY: the vector is exclusively borrowed by the iterator.
         let vec: &mut Vec64<T> = unsafe { self.vec.as_mut() };
         let base = vec.as_mut_ptr();
-        // The guard retains the replacements written before any panic in
-        // `replace_with`.
+        // Retain the replacements written so far if `replace_with` panics.
         let mut guard = SetLenOnDrop { len: vec.len, target: &mut vec.len };
         while guard.len < self.tail_start {
             let Some(element) = replace_with.next() else {

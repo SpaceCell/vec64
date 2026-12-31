@@ -56,7 +56,7 @@ pub struct Alloc64Global;
 unsafe impl GlobalAlloc for Alloc64Global {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // A null pointer reports sizes that are too large to align.
+        // Returns null for sizes that are too large to align, as `GlobalAlloc` requires.
         let Ok(layout) = layout.align_to(ALIGN_64) else { return null_mut() };
         unsafe { System.alloc(layout) }
     }

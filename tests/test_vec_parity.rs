@@ -1,6 +1,6 @@
 //! Compares `Vec64` with the standard library's `Vec`.
 //!
-//! Each case runs the same code against both types and compares the results,
+//! Runs the same code against both types and compares the results,
 //! including lengths, capacities and the state left behind by a panic.
 
 use std::borrow::Cow;
@@ -669,8 +669,7 @@ macro_rules! drain_into {
 
 #[test]
 fn extend_from_drain_matches_std() {
-    // An empty target, one with space to spare, one that is exactly full, and
-    // one that has to grow.
+    // Covers empty and full targets, with and without space to spare.
     for (len, capacity) in [(0, 0), (2, 30), (5, 5), (3, 6)] {
         drain_into!(10, strings(10), |drain, V| {
             let mut out = filled!(V, capacity, strings(len));
@@ -766,7 +765,7 @@ fn drains_with_borrowed_elements_can_move() {
         let collected: V<&str> = v.drain(2..).collect();
         (out.to_vec(), collected.to_vec(), v.to_vec())
     });
-    // A vector of `&'static str` drains into one with a shorter lifetime.
+    // Drains of `&'static str` can extend vectors with a shorter lifetime.
     let mut fixed: Vec64<&'static str> = vec64!["a", "b"];
     let mut out: Vec64<&str> = vec64![text[0].as_str()];
     out.extend(fixed.drain(..));
@@ -787,7 +786,7 @@ fn large_drains_move_between_allocations() {
     assert_eq!((rest.len(), v.len()), (20, 0));
 }
 
-/// An element that `Vec` already aligns to 64 bytes.
+/// Element type with 64-byte alignment, which `Vec` also allocates on that boundary.
 #[repr(align(64))]
 #[derive(Clone, Debug, PartialEq)]
 struct Aligned(String);
@@ -833,7 +832,7 @@ fn from_vec_copies_elements_with_a_smaller_alignment() {
 #[cfg(all(feature = "mmap", target_os = "linux", not(miri)))]
 #[test]
 fn from_vec_copies_sizes_that_use_a_memory_mapping() {
-    // The capacity decides, as it determines how the memory is freed.
+    // Use the capacity, which determines how the memory is freed.
     let mut source = Vec::with_capacity(1 << 20);
     source.extend(strings(5).map(Aligned));
     let copy = source.clone();
@@ -906,7 +905,7 @@ fn every_way_to_consume_a_drain_matches_std() {
             let sum = v.drain(range.clone()).fold(0, |sum, t| sum + t.id);
             log.borrow_mut().push(1000 + sum);
         }));
-        // A panic while the iterator runs its own loop.
+        // Panics inside the iterator's own loop.
         for stop in [0, 4] {
             same!(V => tracked_state!(V, None, |v, _log| {
                 v.drain(range.clone()).for_each(|t| assert!(t.id < stop, "stop"))
@@ -928,8 +927,8 @@ fn every_way_to_consume_a_drain_matches_std() {
     }
 }
 
-/// std reuses the memory of a `vec::IntoIter` in some conversions. That would
-/// give the memory of a `Vec64` a second owner if it applied to a drain.
+/// std reuses the memory of `vec::IntoIter` in some conversions. This must not apply to
+/// drains, as the memory still belongs to the source vector.
 #[test]
 fn std_collections_do_not_reuse_the_memory_of_a_drain() {
     use std::collections::{BinaryHeap, LinkedList, VecDeque};
@@ -1162,7 +1161,7 @@ fn collect_and_extend_from_splice_match_std() {
     splice_every_type_into!(|splice, V| splice.collect::<Vec<_>>());
     splice_every_type_into!(|splice, V| splice.map(|x| (x, 1u8)).collect::<V<_>>());
     splice_every_type_into!(|splice, V| splice.rev().collect::<V<_>>());
-    // An empty target, one that is exactly full, and one with space to spare.
+    // Covers empty and full targets, with and without space to spare.
     for (len, capacity) in [(0, 0), (5, 5), (2, 30)] {
         splice_into!((0..40).map(|i| i as u64), |splice, V| {
             let mut out = filled!(V, capacity, 0..len as u64);
@@ -1214,7 +1213,7 @@ fn every_way_to_consume_a_splice_matches_std() {
                 log.borrow_mut().push(1000 + out.len());
             });
         }
-        // A panic while the iterator runs its own loop.
+        // Panics inside the iterator's own loop.
         for stop in [0, 1, 4] {
             consume!(None, range, |s, _log| s.for_each(|t| assert!(t.id < stop, "stop")));
             consume!(None, range, |s, _log| s.rev().for_each(|t| assert!(t.id > stop, "stop")));
@@ -1283,7 +1282,7 @@ fn a_panic_while_reserving_for_a_splice_keeps_every_element() {
     let mut full = mem::ManuallyDrop::new(Vec64::<Counted>::new());
     unsafe { full.set_len(start) };
     assert!(panics(|| full.extend(v.splice(2..6, []))));
-    // Each removed element is either dropped or in `full`.
+    // Removed elements are either dropped or in `full`.
     assert_eq!(v.len(), 5);
     assert_eq!(DROPS.with(|d| *d.borrow()) + (full.len() - start), 4);
 }
@@ -1329,7 +1328,7 @@ fn vectors_from_arrays_match_std() {
     );
     assert_eq!(Vec64::from([1u8; 3]).as_ptr() as usize % 64, 0);
 
-    // Each element moves into the vector without being dropped.
+    // Elements move into the vector without being dropped.
     let log = Rc::new(RefCell::new(vec![]));
     let array = [0, 1, 2].map(|id| Tracked { id, panics: false, log: log.clone() });
     let v: Vec64<Tracked> = array.into();

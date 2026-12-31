@@ -1,8 +1,8 @@
 //! Comparison and conversion traits for [`Vec64`], matching those of `Vec`.
 //!
 //! ## Details
-//! - Comparisons and hashing use the elements only. A `Vec64` therefore compares
-//!   and hashes the same as a slice, an array or a `Vec` with equal elements.
+//! - Comparisons and hashing only use the elements, with the same results as slices,
+//!   arrays and `Vec`.
 //! - `Cow<[T]>` and `Box<[T]>` contain memory from the global allocator, and
 //!   converting them into a `Vec64` moves the elements to a new allocation.
 

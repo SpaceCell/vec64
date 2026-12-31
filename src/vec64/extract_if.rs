@@ -10,7 +10,7 @@ use super::Vec64;
 
 /// Iterator over the elements removed by [`Vec64::extract_if`].
 ///
-/// Each call to `next` applies the filter until it selects an element.
+/// `next` applies the filter until an element is selected.
 /// Dropping the iterator closes the gaps and retains unvisited elements.
 #[must_use = "iterators do nothing unless consumed. Use `retain_mut` or \
     `extract_if().for_each(drop)` to remove and discard elements"]
@@ -61,8 +61,8 @@ where
             // SAFETY: `index < end <= old_len`, and each element is visited once.
             let current = unsafe { &mut *self.base.as_ptr().add(index) };
             let removed = (self.pred)(current);
-            // The index advances after the filter returns, which retains the
-            // current element if the filter panics.
+            // Advance the index after the filter returns, to retain the current
+            // element if the filter panics.
             self.idx += 1;
             if removed {
                 self.del += 1;
