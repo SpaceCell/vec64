@@ -14,7 +14,7 @@
 - `extend` accepts references to `Copy` types, for example `v.extend(&[1, 2])`.
 - `Vec64::new` can be called in constants.
 - `Vec64::zeros` creates a vector of zeros for the primitive number types. The `ZeroBits` trait marks the types that support it, and can be implemented for other types where all-zero bits are a valid value.
-- The `c_api` feature provides C functions for changing and freeing a `Vec64`, declared in `include/vec64.h`. The `examples/c_abi` folder uses them from C, Python and Go.
+- The `c_api` feature provides C functions for changing and freeing a `Vec64`, declared in `include/vec64.h`. The header also defines typed vectors for C, such as `vec64_f64`. The `examples/c_abi` folder uses them from C, Python and Go.
 
 ### Changed
 - Converting a `Vec` reuses its memory when the elements are aligned to at least 64 bytes. With the `mmap` feature, sizes that use a memory mapping are still copied.

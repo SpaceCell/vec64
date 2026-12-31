@@ -106,7 +106,7 @@ fn check_random_operations<T: Copy + PartialEq + Debug + Default>(item: impl Fn(
                 }
                 13 => {
                     let mut copy = Caller::<T>::new();
-                    assert!(vec64_clone(v, copy.vec(), size));
+                    assert!(vec64_clone(copy.vec(), v, size));
                     assert_eq!(copy.0, expected[..]);
                     // The copy is freed by Rust, and the original by the C function.
                     vec64_free(v, size);

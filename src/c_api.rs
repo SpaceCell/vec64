@@ -324,8 +324,8 @@ pub unsafe extern "C" fn vec64_append(
 /// without being freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vec64_clone(
-    vec: *const Vec64<u8>,
     copy: *mut Vec64<u8>,
+    vec: *const Vec64<u8>,
     element_size: usize,
 ) -> bool {
     // SAFETY: upheld by the caller.
