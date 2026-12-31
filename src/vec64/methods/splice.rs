@@ -9,25 +9,26 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use super::SetLenOnDrop;
-use crate::vec64::Vec64;
+use crate::Vec64Alloc;
+use crate::vec64::cvec::{CVec, CVecAlloc};
 
-/// Iterator over the elements removed by [`Vec64::splice`].
+/// Iterator over the elements removed by [`CVec::splice`].
 ///
 /// Dropping the iterator removes any elements that were not yielded, and
 /// inserts the replacements in their position.
-pub struct Splice<'a, I: Iterator> {
-    drain: RemovedRange<'a, I::Item>,
+pub struct Splice<'a, I: Iterator, A: CVecAlloc = Vec64Alloc> {
+    drain: RemovedRange<'a, I::Item, A>,
     replace_with: I,
 }
 
-impl<'a, I: Iterator> Splice<'a, I> {
+impl<'a, I: Iterator, A: CVecAlloc> Splice<'a, I, A> {
     #[inline]
-    pub(super) fn new(drain: RemovedRange<'a, I::Item>, replace_with: I) -> Self {
+    pub(super) fn new(drain: RemovedRange<'a, I::Item, A>, replace_with: I) -> Self {
         Splice { drain, replace_with }
     }
 }
 
-impl<I: Iterator + Debug> Debug for Splice<'_, I>
+impl<I: Iterator + Debug, A: CVecAlloc> Debug for Splice<'_, I, A>
 where
     I::Item: Debug,
 {
@@ -39,7 +40,7 @@ where
     }
 }
 
-impl<I: Iterator> Iterator for Splice<'_, I> {
+impl<I: Iterator, A: CVecAlloc> Iterator for Splice<'_, I, A> {
     type Item = I::Item;
 
     #[inline]
@@ -72,18 +73,18 @@ impl<I: Iterator> Iterator for Splice<'_, I> {
 // SAFETY: `size_hint` returns the exact number of remaining elements, which come
 // from a slice.
 #[cfg(trusted_len)]
-unsafe impl<I: Iterator> TrustedLen for Splice<'_, I> {}
+unsafe impl<I: Iterator, A: CVecAlloc> TrustedLen for Splice<'_, I, A> {}
 
-impl<I: Iterator> DoubleEndedIterator for Splice<'_, I> {
+impl<I: Iterator, A: CVecAlloc> DoubleEndedIterator for Splice<'_, I, A> {
     #[inline]
     fn next_back(&mut self) -> Option<I::Item> {
         self.drain.next_back()
     }
 }
 
-impl<I: Iterator> ExactSizeIterator for Splice<'_, I> {}
+impl<I: Iterator, A: CVecAlloc> ExactSizeIterator for Splice<'_, I, A> {}
 
-impl<I: Iterator> Drop for Splice<'_, I> {
+impl<I: Iterator, A: CVecAlloc> Drop for Splice<'_, I, A> {
     fn drop(&mut self) {
         self.drain.by_ref().for_each(drop);
         // Replace the iterator with an empty slice, as the vector can reallocate
@@ -127,7 +128,7 @@ impl<I: Iterator> Drop for Splice<'_, I> {
     }
 }
 
-impl<T> RemovedRange<'_, T> {
+impl<T, A: CVecAlloc> RemovedRange<'_, T, A> {
     /// Fills the gap before the tail with elements from `replace_with`.
     ///
     /// Returns `true` if the whole gap was filled, and `false` if the
@@ -138,7 +139,7 @@ impl<T> RemovedRange<'_, T> {
     /// been moved out.
     unsafe fn fill<I: Iterator<Item = T>>(&mut self, replace_with: &mut I) -> bool {
         // SAFETY: the vector is exclusively borrowed by the iterator.
-        let vec: &mut Vec64<T> = unsafe { self.vec.as_mut() };
+        let vec: &mut CVec<T, A> = unsafe { self.vec.as_mut() };
         let base = vec.as_mut_ptr();
         // Retain the replacements written so far if `replace_with` panics.
         let mut guard = SetLenOnDrop { len: vec.len, target: &mut vec.len };
@@ -179,26 +180,26 @@ impl<T> RemovedRange<'_, T> {
 /// `Splice` fills the gap and moves the tail while this iterator is in use, which
 /// requires access to its fields. Dropping it removes any elements that were not
 /// yielded and moves the tail into place.
-pub(super) struct RemovedRange<'a, T> {
+pub(super) struct RemovedRange<'a, T, A: CVecAlloc> {
     /// Index of the tail to preserve.
     tail_start: usize,
     /// Length of the tail.
     tail_len: usize,
     /// Remaining elements to remove.
     iter: slice::Iter<'a, T>,
-    vec: NonNull<Vec64<T>>,
+    vec: NonNull<CVec<T, A>>,
 }
 
 // SAFETY: `RemovedRange` has shared access to its elements through `&self`, and
 // has exclusive access to the vector for `'a`.
-unsafe impl<T: Sync> Sync for RemovedRange<'_, T> {}
+unsafe impl<T: Sync, A: CVecAlloc> Sync for RemovedRange<'_, T, A> {}
 // SAFETY: sending the iterator moves the remaining elements with it.
-unsafe impl<T: Send> Send for RemovedRange<'_, T> {}
+unsafe impl<T: Send, A: CVecAlloc> Send for RemovedRange<'_, T, A> {}
 
-impl<'a, T> RemovedRange<'a, T> {
+impl<'a, T, A: CVecAlloc> RemovedRange<'a, T, A> {
     /// Starts removing `range`, which must be within the bounds of `vec`.
     #[inline]
-    pub(super) fn new(vec: &'a mut Vec64<T>, range: Range<usize>) -> Self {
+    pub(super) fn new(vec: &'a mut CVec<T, A>, range: Range<usize>) -> Self {
         let len = vec.len();
         debug_assert!(range.start <= range.end && range.end <= len);
         // The shorter length excludes moved-from elements from the vector if
@@ -218,13 +219,13 @@ impl<'a, T> RemovedRange<'a, T> {
     }
 }
 
-impl<T: Debug> Debug for RemovedRange<'_, T> {
+impl<T: Debug, A: CVecAlloc> Debug for RemovedRange<'_, T, A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Drain").field(&self.iter.as_slice()).finish()
     }
 }
 
-impl<T> Iterator for RemovedRange<'_, T> {
+impl<T, A: CVecAlloc> Iterator for RemovedRange<'_, T, A> {
     type Item = T;
 
     #[inline]
@@ -239,7 +240,7 @@ impl<T> Iterator for RemovedRange<'_, T> {
     }
 }
 
-impl<T> DoubleEndedIterator for RemovedRange<'_, T> {
+impl<T, A: CVecAlloc> DoubleEndedIterator for RemovedRange<'_, T, A> {
     #[inline]
     fn next_back(&mut self) -> Option<T> {
         // SAFETY: each element is yielded once, and is excluded from the vector.
@@ -247,15 +248,15 @@ impl<T> DoubleEndedIterator for RemovedRange<'_, T> {
     }
 }
 
-impl<T> ExactSizeIterator for RemovedRange<'_, T> {}
+impl<T, A: CVecAlloc> ExactSizeIterator for RemovedRange<'_, T, A> {}
 
-impl<T> Drop for RemovedRange<'_, T> {
+impl<T, A: CVecAlloc> Drop for RemovedRange<'_, T, A> {
     fn drop(&mut self) {
         /// Moves the tail into place and restores the length, including while
         /// unwinding.
-        struct DropGuard<'r, 'a, T>(&'r mut RemovedRange<'a, T>);
+        struct DropGuard<'r, 'a, T, A: CVecAlloc>(&'r mut RemovedRange<'a, T, A>);
 
-        impl<T> Drop for DropGuard<'_, '_, T> {
+        impl<T, A: CVecAlloc> Drop for DropGuard<'_, '_, T, A> {
             fn drop(&mut self) {
                 if self.0.tail_len == 0 {
                     return;
