@@ -36,7 +36,7 @@ let values = Vec64::from_slice(&[1, 2, 3]);
 
 ## License
 
-Copyright Peter Garfield Bower 2025-2026.
+Copyright Peter G. Bower 2025-2026.
 
 Licensed under the Apache License 2.0.
 

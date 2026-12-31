@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+ZeroBits trait for faster zero initiation when simply making all the bits zero works. For certain types, this is an invalid operation, hence the marker trait helps avoid
+unsafe propagating for every call-site once implemented for a given type.
+
 ## [0.5.4] - 2026-10-04
 
 Nightly compatibility release.
