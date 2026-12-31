@@ -1,51 +1,35 @@
 # Changelog
 
-## Unreleased
+## [0.6.0] Stable Rust and C layout 2026-12-31.
 
-`Vec64` now has a fixed layout, and `vec64` builds on stable Rust from version
-1.100.
+`Vec64` now has a fixed layout, and `vec64` builds on stable Rust from version 1.100. The fixed layout means that a `Vec64` can be shared with C, and between Rust programs built with different compiler versions.
 
 ### Added
-- `Vec64` is a `#[repr(C)]` struct of pointer, length and capacity, which other
-  compilers and C can read in place.
-- The stable methods of `Vec` are now defined on `Vec64`, including
-  `from_fn`, `from_parts`, `into_parts` and `into_raw_parts`.
-- `Drain`, `Splice` and `ExtractIf` are the iterators returned by
-  `Vec64::drain`, `Vec64::splice` and `Vec64::extract_if`. `Drain` is an alias
-  for `std::vec::IntoIter<T, TailGuard<'_, T>>`, and `TailGuard` restores the
-  source vector when the iterator is dropped.
-- `IntoIter<T>` is an alias for the iterator returned by `Vec64::into_iter`.
-- `Vec64` implements `From` for `[T; N]`, `&[T; N]`, `&mut [T; N]`, `Cow<[T]>` and
-  `Box<[T]>`.
-- `Vec64` compares with slices, arrays and `Cow<[T]>`, and implements `Eq`, `Ord`
-  and `Hash`. `extend` also accepts iterators over references to `Copy` types.
-- `Vec64::new` can now be called in constants.
-- ZeroBits trait for faster zero initiation when simply making all the bits zero works. For certain types, this is an invalid operation, hence the marker trait helps avoid
-  unsafe propagating for every call-site once implemented for a given type.
+- `Vec64` has a fixed C layout of pointer, length and capacity. C programs, and Rust code built with a different compiler version, can read it in place.
+- `Vec64` provides the stable methods of `Vec`, including `from_fn`, `from_parts`, `into_parts` and `into_raw_parts`.
+- `drain`, `splice` and `extract_if` return the new public types `Drain`, `Splice` and `ExtractIf`, which work on both stable and nightly Rust.
+- `IntoIter<T>` - public alias for the iterator returned by `Vec64::into_iter`.
+- `Vec64` can now be created from arrays, `Cow<[T]>` and `Box<[T]>` using `From`.
+- `Vec64` can also now be compared with slices, arrays and `Cow<[T]>`, and implements `Eq`, `Ord` and `Hash`.
+- `extend` accepts references to `Copy` types, for example `v.extend(&[1, 2])`.
+- `Vec64::new` can be called in constants.
+- `Vec64::zeros` creates a vector of zeros for the primitive number types. The `ZeroBits` trait marks the types that support it, and can be implemented for other types where all-zero bits are a valid value.
 
 ### Changed
-- Converting a `Vec` with elements aligned to at least 64 bytes now reuses its
-  memory. Under the `mmap` feature, sizes that use a memory mapping are still
-  copied.
+- Converting a `Vec` reuses its memory when the elements are aligned to at least 64 bytes. With the `mmap` feature, sizes that use a memory mapping are still copied.
 
 ### Fixed
-- `vec64![a, b]` and `vec64![bool a, b]` evaluated each element twice, which ran
-  function calls and allocations an additional time.
-- `try_reserve` and `try_reserve_exact` now return an error for sizes within 64
-  bytes of the maximum, where they previously panicked. `Alloc64Global` returns
-  a null pointer for these sizes.
+- `vec64![a, b]` and `vec64![bool a, b]` evaluate each element once. Previously, each element was evaluated twice.
+- `try_reserve` and `try_reserve_exact` return an error for sizes within 64 bytes of the maximum. `Alloc64Global` returns a null pointer for these sizes.
 
 ### Breaking changes
-- The inner `Vec` is no longer available through `.0`, and `Vec64(vec)` is
-  replaced by `Vec64::from(vec)`. `Vec::from(vec64)` converts in the other
-  direction without copying.
-- `Vec64<T>` now dereferences to `[T]` rather than `Vec<T, Vec64Alloc>`.
-- Values borrowed by the elements of a `Vec64` must now outlive the `Vec64`
-  itself. For example, in `Vec64<&T>`, the referenced values need to be declared
-  before the vector.
-- `Option<Vec64<T>>` has the same size as `Vec64<T>`, whereas other enums that
-  contain a `Vec64` may be larger than before.
-- The minimum supported Rust version is now 1.100.
+There are some minor costs and intentionally minimised compromises as a result of the benefits of stabilisation and C-ABI compatibility:
+
+- The inner `Vec` is no longer available through `.0`. Use `Vec64::from(vec)` and `Vec::from(vec64)` to convert. Conversions to and from `Vec<T, Vec64Alloc>` do not copy.
+- `Vec64<T>` dereferences to `[T]` rather than `Vec<T, Vec64Alloc>`.
+- In a `Vec64` of references, the referenced values must be declared before the vector.
+- Enums that contain a `Vec64` may be larger than before. `Option<Vec64<T>>` is still the same size as `Vec64<T>`.
+- The minimum supported Rust version is 1.100.
 
 ## [0.5.4] - 2026-10-04
 
