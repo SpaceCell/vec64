@@ -11,9 +11,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build_probe.rs");
     println!("cargo:rerun-if-env-changed=VEC64_HUGE_PAGE_BYTES");
 
-    // `trusted_len` selects faster paths in std for `splice`. `allocator_nightly`
-    // enables the methods of `Vec` that std only provides for custom allocators on
-    // nightly, such as `drain`.
+    // `trusted_len` selects faster paths in std for `Vec64::splice`. `allocator_nightly`
+    // enables `drain`, `splice`, `extract_if` and `peek_mut` on a `Vec` that uses the
+    // allocators in this crate.
     for name in ["trusted_len", "allocator_nightly"] {
         println!("cargo:rustc-check-cfg=cfg({name})");
         if compiles_probe(name) {

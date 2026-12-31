@@ -211,7 +211,15 @@ unsafe fn heap_shrink(
         .ok_or(AllocError)
 }
 
-/// Allows `Vec` to provide its nightly-only methods with this allocator.
+/// Enables `drain`, `splice`, `extract_if` and `peek_mut` on `Vec<T, MAllocPg64>`, which
+/// std restricts to allocators that implement this trait.
+///
+/// This only applies to a `Vec`, for example after converting a `Vec64` with
+/// `Vec::from`. `Vec64` does not use the trait, and provides its own `drain`,
+/// `splice` and `extract_if` on both stable and nightly Rust.
+///
+/// The trait is unstable. `build.rs` sets `allocator_nightly` when the compiler
+/// provides it.
 #[cfg(allocator_nightly)]
 impl AllocatorNightly for MAllocPg64 {}
 
