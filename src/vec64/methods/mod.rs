@@ -4,6 +4,7 @@
 //! A drop guard writes back the resulting pointer, length and capacity, including
 //! during unwinding.
 
+use std::alloc::Global;
 use std::collections::TryReserveError;
 use std::hint::assert_unchecked;
 use std::mem::{self, ManuallyDrop, MaybeUninit};
@@ -12,6 +13,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use super::Vec64;
+use super::cvec::{CVec, CVecAlloc};
 use crate::Vec64Alloc;
 
 mod drain;
@@ -81,23 +83,23 @@ fn resolve_range<R: RangeBounds<usize>>(range: R, len: usize) -> Range<usize> {
     start..end
 }
 
-impl<T> Vec64<T> {
+impl<T, A: CVecAlloc> CVec<T, A> {
     /// Runs `operation` through a temporary `Vec` backed by the same allocation.
     /// Writes back the resulting length and any allocation changes on return
     /// or during unwinding.
     #[inline]
     pub(super) fn as_custom_vec<R>(
         &mut self,
-        operation: impl FnOnce(&mut Vec<T, Vec64Alloc>) -> R,
+        operation: impl FnOnce(&mut Vec<T, A>) -> R,
     ) -> R {
-        struct WriteBack<'a, T> {
-            vec: &'a mut ManuallyDrop<Vec<T, Vec64Alloc>>,
-            target: &'a mut Vec64<T>,
+        struct WriteBack<'a, T, A: CVecAlloc> {
+            vec: &'a mut ManuallyDrop<Vec<T, A>>,
+            target: &'a mut CVec<T, A>,
             /// Pointer and capacity of `target` before the operation.
             initial: (NonNull<T>, usize),
         }
 
-        impl<T> Drop for WriteBack<'_, T> {
+        impl<T, A: CVecAlloc> Drop for WriteBack<'_, T, A> {
             #[inline]
             fn drop(&mut self) {
                 // SAFETY: the pointer of a `Vec` is never null.
@@ -112,11 +114,11 @@ impl<T> Vec64<T> {
         }
 
         let initial = (self.ptr, self.cap);
-        // SAFETY: the fields describe an allocation from `Vec64Alloc` in the
+        // SAFETY: the fields describe an allocation from `A` in the
         // form that `Vec` expects. `ManuallyDrop` leaves ownership with `self`,
         // which is mutably borrowed until the fields are written back.
         let mut vec = ManuallyDrop::new(unsafe {
-            Vec::from_raw_parts_in(self.ptr.as_ptr(), self.len, self.cap, Vec64Alloc::default())
+            Vec::from_raw_parts_in(self.ptr.as_ptr(), self.len, self.cap, A::default())
         });
         let guard = WriteBack { vec: &mut vec, target: self, initial };
         operation(&mut *guard.vec)
@@ -168,7 +170,7 @@ impl<T> Vec64<T> {
                 self.ptr.as_ptr().cast::<MaybeUninit<T>>(),
                 self.cap,
                 self.cap,
-                Vec64Alloc::default(),
+                A::default(),
             )
         });
         // Adding an uninitialised element grows a full `Vec` without another
@@ -215,13 +217,13 @@ impl<T> Vec64<T> {
     /// and does nothing for any other iterator.
     #[inline]
     pub(super) fn append_elements<I: Iterator<Item = T>>(&mut self, iter: I) {
-        let Some(source) = remaining_slice(&iter) else {
+        let Some(source) = remaining_slice::<T, _, A>(&iter) else {
             return;
         };
         let (source, count) = (source.as_ptr(), source.len());
         // SAFETY: the length is less than or equal to the capacity.
         unsafe { self.reserve_from(self.len, count) };
-        if is_drain::<T, I>() && count * mem::size_of::<T>() >= LOOP_COPY_MIN {
+        if is_drain::<T, I, A>() && count * mem::size_of::<T>() >= LOOP_COPY_MIN {
             self.append_elements_in_loop(iter);
             return;
         }
@@ -244,13 +246,13 @@ impl<T> Vec64<T> {
         self.as_custom_vec(|vec| vec.extend(iter.map(|element| element)));
     }
 
-    /// Converts into a `Vec` that uses `Vec64Alloc`, without copying the elements.
+    /// Converts into a `Vec` that uses the same allocator, without copying the elements.
     #[inline]
-    pub(super) fn into_custom_vec(self) -> Vec<T, Vec64Alloc> {
+    pub(super) fn into_custom_vec(self) -> Vec<T, A> {
         let (ptr, len, cap) = self.into_raw_parts();
         // SAFETY: ownership of the allocation moves from `self` to the `Vec`,
-        // and the allocator is the one that `Vec64` uses.
-        unsafe { Vec::from_raw_parts_in(ptr, len, cap, Vec64Alloc::default()) }
+        // and both use the same allocator.
+        unsafe { Vec::from_raw_parts_in(ptr, len, cap, A::default()) }
     }
 
     /// Reserves capacity for `used + additional` elements, preserving the
@@ -273,7 +275,7 @@ impl<T> Vec64<T> {
                 self.ptr.as_ptr().cast::<MaybeUninit<T>>(),
                 used,
                 self.cap,
-                Vec64Alloc::default(),
+                A::default(),
             )
         });
         vec.reserve(additional);
@@ -290,17 +292,6 @@ impl<T> Vec64<T> {
         F: FnMut(usize) -> T,
     {
         (0..length).map(f).collect()
-    }
-
-    /// Creates a vector from a raw allocation, as [`Vec64::from_raw_parts`]
-    /// does, using a `NonNull` pointer.
-    ///
-    /// # Safety
-    /// The requirements are the same as for [`Vec64::from_raw_parts`].
-    #[inline]
-    pub unsafe fn from_parts(ptr: NonNull<T>, length: usize, capacity: usize) -> Self {
-        // SAFETY: upheld by the caller.
-        unsafe { Self::from_raw_parts(ptr.as_ptr(), length, capacity) }
     }
 
     /// Decomposes the vector into its pointer, length and capacity.
@@ -341,12 +332,6 @@ impl<T> Vec64<T> {
     #[inline]
     pub const fn capacity(&self) -> usize {
         self.cap
-    }
-
-    /// Returns a reference to the underlying allocator.
-    #[inline]
-    pub const fn allocator(&self) -> &Vec64Alloc {
-        &Vec64Alloc {}
     }
 
     /// Returns a pointer to the first element, or a dangling pointer when
@@ -511,7 +496,7 @@ impl<T> Vec64<T> {
     }
 
     /// Converts into a boxed slice, discarding any unused capacity.
-    pub fn into_boxed_slice(self) -> Box<[T], Vec64Alloc> {
+    pub fn into_boxed_slice(self) -> Box<[T], A> {
         self.into_custom_vec().into_boxed_slice()
     }
 
@@ -707,7 +692,7 @@ impl<T> Vec64<T> {
     /// assert_eq!(&removed[..], &[2, 3]);
     /// ```
     #[track_caller]
-    pub fn drain<R>(&mut self, range: R) -> Drain<'_, T>
+    pub fn drain<R>(&mut self, range: R) -> Drain<'_, T, A>
     where
         R: RangeBounds<usize>,
     {
@@ -736,7 +721,7 @@ impl<T> Vec64<T> {
     /// ```
     #[inline]
     #[track_caller]
-    pub fn splice<R, I>(&mut self, range: R, replace_with: I) -> Splice<'_, I::IntoIter>
+    pub fn splice<R, I>(&mut self, range: R, replace_with: I) -> Splice<'_, I::IntoIter, A>
     where
         R: RangeBounds<usize>,
         I: IntoIterator<Item = T>,
@@ -765,7 +750,7 @@ impl<T> Vec64<T> {
     /// assert_eq!(&even[..], &[2, 4]);
     /// ```
     #[track_caller]
-    pub fn extract_if<F, R>(&mut self, range: R, filter: F) -> ExtractIf<'_, T, F>
+    pub fn extract_if<F, R>(&mut self, range: R, filter: F) -> ExtractIf<'_, T, F, A>
     where
         F: FnMut(&mut T) -> bool,
         R: RangeBounds<usize>,
@@ -784,14 +769,14 @@ impl<T> Vec64<T> {
     /// Caller must guarantee `start <= end <= self.len()`.
     pub(super) unsafe fn drop_and_shift(&mut self, start: usize, end: usize) {
         /// Shifts the tail and restores the length, including while unwinding.
-        struct TailGuard<'a, T> {
-            vec: &'a mut Vec64<T>,
+        struct TailGuard<'a, T, A: CVecAlloc> {
+            vec: &'a mut CVec<T, A>,
             start: usize,
             end: usize,
             len: usize,
         }
 
-        impl<T> Drop for TailGuard<'_, T> {
+        impl<T, A: CVecAlloc> Drop for TailGuard<'_, T, A> {
             fn drop(&mut self) {
                 let tail = self.len - self.end;
                 // SAFETY: `[end, len)` holds initialised elements inside the
@@ -818,7 +803,26 @@ impl<T> Vec64<T> {
     }
 }
 
-impl<T: Clone> Vec64<T> {
+impl<T> Vec64<T> {
+    /// Creates a vector from a raw allocation, as [`Vec64::from_raw_parts`]
+    /// does, using a `NonNull` pointer.
+    ///
+    /// # Safety
+    /// The requirements are the same as for [`Vec64::from_raw_parts`].
+    #[inline]
+    pub unsafe fn from_parts(ptr: NonNull<T>, length: usize, capacity: usize) -> Self {
+        // SAFETY: upheld by the caller.
+        unsafe { Self::from_raw_parts(ptr.as_ptr(), length, capacity) }
+    }
+
+    /// Returns a reference to the underlying allocator.
+    #[inline]
+    pub const fn allocator(&self) -> &Vec64Alloc {
+        &Vec64Alloc {}
+    }
+}
+
+impl<T: Clone, A: CVecAlloc> CVec<T, A> {
     /// Resizes to `new_len` elements, using clones of `value` for any new ones.
     #[inline]
     pub fn resize(&mut self, new_len: usize, value: T) {
@@ -854,7 +858,7 @@ impl<T: Clone> Vec64<T> {
     }
 }
 
-impl<T: PartialEq> Vec64<T> {
+impl<T: PartialEq, A: CVecAlloc> CVec<T, A> {
     /// Removes consecutive repeated elements.
     #[inline]
     pub fn dedup(&mut self) {
@@ -862,15 +866,15 @@ impl<T: PartialEq> Vec64<T> {
     }
 }
 
-impl<T, const N: usize> Vec64<[T; N]> {
+impl<T, A: CVecAlloc, const N: usize> CVec<[T; N], A> {
     /// Flattens a vector of arrays into a vector of their elements, reusing the
     /// allocation.
     ///
     /// # Panics
     /// Panics if the resulting length overflows a `usize`, which is only
     /// possible for zero-sized elements.
-    pub fn into_flattened(self) -> Vec64<T> {
-        Vec64::from(self.into_custom_vec().into_flattened())
+    pub fn into_flattened(self) -> CVec<T, A> {
+        CVec::from(self.into_custom_vec().into_flattened())
     }
 }
 
@@ -888,4 +892,12 @@ const _: () = {
     assert!(mem::offset_of!(Vec64<String>, cap) == 2 * mem::size_of::<usize>());
 
     assert!(mem::size_of::<Option<Vec64<u8>>>() == mem::size_of::<Vec64<u8>>());
+
+    assert!(mem::size_of::<CVec<u8, Global>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::align_of::<CVec<u8, Global>>() == mem::align_of::<usize>());
+    assert!(mem::offset_of!(CVec<u8, Global>, ptr) == 0);
+    assert!(mem::offset_of!(CVec<u8, Global>, len) == mem::size_of::<usize>());
+    assert!(mem::offset_of!(CVec<u8, Global>, cap) == 2 * mem::size_of::<usize>());
+
+    assert!(mem::size_of::<Option<CVec<u8, Global>>>() == mem::size_of::<CVec<u8, Global>>());
 };

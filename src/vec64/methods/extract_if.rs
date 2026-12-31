@@ -5,16 +5,17 @@ use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::slice;
 
-use crate::vec64::Vec64;
+use crate::Vec64Alloc;
+use crate::vec64::cvec::{CVec, CVecAlloc};
 
-/// Iterator over the elements removed by [`Vec64::extract_if`].
+/// Iterator over the elements removed by [`CVec::extract_if`].
 ///
 /// `next` applies the filter until an element is selected.
 /// Dropping the iterator closes the gaps and retains unvisited elements.
 #[must_use = "iterators do nothing unless consumed. Use `retain_mut` or \
     `extract_if().for_each(drop)` to remove and discard elements"]
-pub struct ExtractIf<'a, T, F> {
-    vec: &'a mut Vec64<T>,
+pub struct ExtractIf<'a, T, F, A: CVecAlloc = Vec64Alloc> {
+    vec: &'a mut CVec<T, A>,
     /// Pointer to the first element of the vector, which does not reallocate
     /// while it is borrowed here.
     base: NonNull<T>,
@@ -31,14 +32,14 @@ pub struct ExtractIf<'a, T, F> {
 
 // SAFETY: `base` points into the vector that is exclusively borrowed by `vec`, and
 // provides the same access.
-unsafe impl<T: Send, F: Send> Send for ExtractIf<'_, T, F> {}
+unsafe impl<T: Send, F: Send, A: CVecAlloc> Send for ExtractIf<'_, T, F, A> {}
 // SAFETY: shared access permits neither mutation of the vector nor invocation
 // of the predicate.
-unsafe impl<T: Sync, F: Sync> Sync for ExtractIf<'_, T, F> {}
+unsafe impl<T: Sync, F: Sync, A: CVecAlloc> Sync for ExtractIf<'_, T, F, A> {}
 
-impl<'a, T, F> ExtractIf<'a, T, F> {
+impl<'a, T, F, A: CVecAlloc> ExtractIf<'a, T, F, A> {
     /// Starts filtering `range`, which must be within the bounds of `vec`.
-    pub(super) fn new(vec: &'a mut Vec64<T>, range: Range<usize>, pred: F) -> Self {
+    pub(super) fn new(vec: &'a mut CVec<T, A>, range: Range<usize>, pred: F) -> Self {
         let old_len = vec.len();
         debug_assert!(range.start <= range.end && range.end <= old_len);
         // The zero length excludes moved-from elements from the vector if the
@@ -49,7 +50,7 @@ impl<'a, T, F> ExtractIf<'a, T, F> {
     }
 }
 
-impl<T, F> Iterator for ExtractIf<'_, T, F>
+impl<T, F, A: CVecAlloc> Iterator for ExtractIf<'_, T, F, A>
 where
     F: FnMut(&mut T) -> bool,
 {
@@ -85,7 +86,7 @@ where
     }
 }
 
-impl<T, F> Drop for ExtractIf<'_, T, F> {
+impl<T, F, A: CVecAlloc> Drop for ExtractIf<'_, T, F, A> {
     fn drop(&mut self) {
         // SAFETY: elements from `idx` onwards have not been visited and are
         // initialised. After the move, all retained elements are contiguous.
@@ -103,7 +104,7 @@ impl<T, F> Drop for ExtractIf<'_, T, F> {
     }
 }
 
-impl<T: Debug, F> Debug for ExtractIf<'_, T, F> {
+impl<T: Debug, F, A: CVecAlloc> Debug for ExtractIf<'_, T, F, A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let base = self.base.as_ptr();
         // SAFETY: the first `idx - del` elements are retained, and those from
