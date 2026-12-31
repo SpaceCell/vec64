@@ -11,9 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=nightly_traits.rs");
     println!("cargo:rerun-if-env-changed=VEC64_HUGE_PAGE_BYTES");
 
-    // `trusted_len` selects faster paths in std for `Vec64::splice`. `allocator_nightly`
-    // enables `drain`, `splice`, `extract_if` and `peek_mut` on a `Vec` that uses the
-    // allocators in this crate.
+    // Check compiler support for each unstable trait independently.
     for name in ["trusted_len", "allocator_nightly"] {
         println!("cargo:rustc-check-cfg=cfg({name})");
         if compiler_supports(name) {
@@ -53,8 +51,8 @@ fn main() {
     .expect("failed to write huge_page.rs");
 }
 
-/// Returns `true` if the compiler provides the nightly trait that `name` selects in
-/// `nightly_traits.rs`.
+/// Checks whether Cargo's Rust compiler can compile the trait implementation
+/// selected by `name`.
 fn compiler_supports(name: &str) -> bool {
     let (Some(rustc), Some(out_dir)) = (env::var_os("RUSTC"), env::var_os("OUT_DIR")) else {
         return false;

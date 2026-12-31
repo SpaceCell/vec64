@@ -1,22 +1,8 @@
-//! # `Vec` methods for [`Vec64`]
+//! Vector operations for the fixed-layout [`Vec64`].
 //!
-//! Provides the inherent methods of the standard library's `Vec` with the same
-//! names, signatures and results.
-//!
-//! ## Structure
-//! - `mod.rs`: the methods
-//! - `drain.rs`, `extract_if.rs` and `splice.rs`: the iterators that the methods of
-//!   the same name return
-//!
-//! ## Details
-//! - Element access, `push` and `pop` operate on the fields of `Vec64`.
-//! - Most other methods run std's own implementation through
-//!   `as_custom_vec`.
-//!   Methods that add elements reserve the space first, which lets the compiler
-//!   keep the `Vec` in registers when it does not have to grow.
-//! - `drain` returns std's `vec::IntoIter` over the drained elements in place.
-//! - `splice` and `extract_if` return iterators defined in this crate, as std's
-//!   versions store a reference to a real `Vec`.
+//! Operations that delegate to `Vec` use a temporary view of the allocation.
+//! A drop guard writes back the resulting pointer, length and capacity, including
+//! during unwinding.
 
 use std::collections::TryReserveError;
 use std::hint::assert_unchecked;
@@ -40,11 +26,9 @@ pub use drain::{Drain, TailGuard};
 pub use extract_if::ExtractIf;
 pub use splice::Splice;
 
-/// Size in bytes from which a drain is appended with a loop in place of `memcpy`.
-///
-/// Allocators commonly return newly mapped memory from this size. glibc uses
-/// `rep movsb` for these copies on some x86-64 processors, which is slower than a
-/// loop when the copy is the first access to the target's pages.
+/// Minimum byte count for appending a drain with an element loop. On some
+/// x86-64 systems, glibc's `rep movsb` path is slower when first touching newly
+/// mapped destination pages.
 const LOOP_COPY_MIN: usize = 128 * 1024;
 
 /// Counts elements in a local variable, and sets the length of a vector when
@@ -64,7 +48,8 @@ impl Drop for SetLenOnDrop<'_> {
 /// Resolves `range` against a length of `len`.
 ///
 /// # Panics
-/// Panics if the start is greater than the end, or the end is greater than `len`.
+/// Panics if a bound overflows when converted to a half-open range, the start
+/// exceeds the end, or the end exceeds `len`.
 #[track_caller]
 #[inline]
 fn resolve_range<R: RangeBounds<usize>>(range: R, len: usize) -> Range<usize> {
@@ -97,21 +82,14 @@ fn resolve_range<R: RangeBounds<usize>>(range: R, len: usize) -> Range<usize> {
 }
 
 impl<T> Vec64<T> {
-    /// Runs `operation` on the contents as a `Vec` that uses `Vec64Alloc`.
-    ///
-    /// The pointer, length and capacity are written back afterwards, including
-    /// while unwinding. After a panic in a user closure or an element's destructor,
-    /// the state is therefore the one that `Vec` documents.
-    ///
-    /// The pointer and capacity are only written if they changed. The compiler
-    /// removes the comparison and both writes from code that cannot reallocate.
+    /// Runs `operation` through a temporary `Vec` backed by the same allocation.
+    /// Writes back the resulting length and any allocation changes on return
+    /// or during unwinding.
     #[inline]
     pub(super) fn as_custom_vec<R>(
         &mut self,
         operation: impl FnOnce(&mut Vec<T, Vec64Alloc>) -> R,
     ) -> R {
-        // The `Vec` is a separate variable, which keeps references to `self` out
-        // of the memory that std receives.
         struct WriteBack<'a, T> {
             vec: &'a mut ManuallyDrop<Vec<T, Vec64Alloc>>,
             target: &'a mut Vec64<T>,
@@ -163,12 +141,7 @@ impl<T> Vec64<T> {
         }
     }
 
-    /// Grows the allocation for at least `additional` more elements, with
-    /// amortised growth.
-    ///
-    /// Inlining avoids a call in addition to the one that std makes. Neither passes
-    /// a reference to `self`, which allows the compiler to keep the fields in
-    /// registers across repeated operations.
+    /// Reserves space for `additional` elements using amortised growth.
     ///
     /// # Safety
     /// `additional` must exceed the spare capacity.
@@ -208,12 +181,11 @@ impl<T> Vec64<T> {
 
     /// Appends the elements of `iter`, growing the allocation as required.
     ///
-    /// The allocation grows by the remaining size hint each time it is full, which
-    /// matches the capacity that std's `Vec` reaches.
+    /// When full, reserve for the next element and the iterator's remaining
+    /// lower size bound.
     #[inline]
     pub(super) fn extend_desugared<I: Iterator<Item = T>>(&mut self, mut iter: I) {
         loop {
-            // Fill the spare capacity, which has a fixed end.
             let (ptr, cap) = (self.ptr.as_ptr(), self.cap);
             let mut guard = SetLenOnDrop { len: self.len, target: &mut self.len };
             while guard.len < cap {
@@ -380,7 +352,8 @@ impl<T> Vec64<T> {
     /// Returns a pointer to the first element, or a dangling pointer when
     /// nothing is allocated.
     ///
-    /// The pointer is valid for the full capacity.
+    /// Only the first `len()` elements are initialised. Reallocation can
+    /// invalidate the pointer.
     #[inline]
     pub const fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
@@ -389,7 +362,8 @@ impl<T> Vec64<T> {
     /// Returns a mutable pointer to the first element, or a dangling pointer
     /// when nothing is allocated.
     ///
-    /// The pointer is valid for the full capacity.
+    /// Only the first `len()` elements are initialised. Reallocation can
+    /// invalidate the pointer.
     #[inline]
     pub const fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr.as_ptr()
@@ -447,7 +421,6 @@ impl<T> Vec64<T> {
     /// Panics if the new capacity exceeds `isize::MAX` bytes.
     #[inline]
     pub fn push(&mut self, value: T) {
-        // Use a local copy, as `grow_one` does not change the length.
         let len = self.len;
         if len == self.cap {
             // SAFETY: the condition above is the requirement of `grow_one`.
@@ -560,7 +533,6 @@ impl<T> Vec64<T> {
             return;
         }
         let removed = self.len - len;
-        // The shorter length excludes the elements if one panics while dropping.
         self.len = len;
         // SAFETY: the elements from `len` to the previous length are initialised,
         // and are excluded from the vector before they are dropped.
@@ -746,8 +718,8 @@ impl<T> Vec64<T> {
     /// Replaces the elements in `range` with those from `replace_with`, and
     /// returns the removed elements as an iterator.
     ///
-    /// The replacement takes place when the iterator is dropped. The two sides
-    /// can have different lengths.
+    /// Dropping the iterator inserts the replacement elements. Their number
+    /// may differ from the length of the removed range.
     ///
     /// # Panics
     /// Panics if the start is greater than the end, or the end is greater than

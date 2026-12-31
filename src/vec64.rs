@@ -51,7 +51,7 @@ pub use methods::{Drain, ExtractIf, Splice, TailGuard};
 /// allocation is guaranteed to be aligned. If you construct a buffer that mixes headers,
 /// metadata, and then Arrow data pages, and you plan to extract or process the Arrow
 /// portion with `Vec64::from_raw_parts` or SIMD at its offset, you must insert your own
-/// zero-byte padding so that the Arrow section’s start falls on a 64-byte boundary.
+/// zero-byte padding so that the Arrow section's start falls on a 64-byte boundary.
 /// Without that manual padding, the middle of the buffer will not be aligned and
 /// unaligned access or unsafe reconstitution may fail or force a reallocation.
 ///
@@ -59,19 +59,17 @@ pub use methods::{Drain, ExtractIf, Splice, TailGuard};
 /// automatically handles such padding, and therefore this is only relevant if you leverage `Vec64` manually.
 ///
 /// ## Notes
-/// - The stable `Vec` methods are available with the same names and signatures. Methods
-///   that receive an allocator are the exception, as `Vec64` always uses `Vec64Alloc`.
-/// - When passing to APIs expecting a `Vec<T, Vec64Alloc>`, use `Vec::from` to convert
-///   without copying.
+/// - `Vec64` provides the stable `Vec` methods and selects `Vec64Alloc` internally.
+/// - Use `Vec::from` to convert to `Vec<T, Vec64Alloc>` without copying elements.
 /// - Avoid mixing `Vec` and `Vec64` unless both use the same custom allocator (`Vec64Alloc`).
 /// - Alignment helps with contiguous, stride-friendly access; it does not improve
 ///   temporal locality or benefit random-access patterns.
 ///
 /// ## Layout
-/// The fields are always the pointer, length and capacity, in that order, each the size of a
-/// pointer. Code built with another compiler or in C can therefore read them in place. The
-/// pointer is never null, and is dangling when nothing is allocated. The capacity is counted
-/// in elements, and is `usize::MAX` for zero-sized elements.
+/// The C layout consists of a non-null data pointer followed by the length
+/// and capacity as `usize` fields. Length and capacity are measured in
+/// elements. The pointer is dangling when there is no allocation. For
+/// zero-sized elements, the capacity is `usize::MAX`.
 #[repr(C)]
 pub struct Vec64<T> {
     ptr: NonNull<T>,
@@ -333,16 +331,12 @@ impl<T> Vec64<T> {
             }
         }
 
-        // Fallback path. drop_and_shift handles drop ordering, panic safety,
-        // and the tail memmove. Capacity is preserved.
-        // SAFETY: the asserts and early returns above guarantee
-        // `start < end < len`.
+        // SAFETY: range validation and the early returns ensure `start < end < len`.
         unsafe { self.drop_and_shift(start, end) };
     }
 
-    /// mmap fast path for `delete_range`. Returns `true` when the splice
-    /// succeeded; `false` to signal the caller should fall back to
-    /// `drop_and_shift`.
+    /// Attempts to delete the range by remapping pages. A return value of
+    /// `false` leaves the vector available for `drop_and_shift`.
     ///
     /// Fires when the allocation is mmap-backed and the deleted byte span is
     /// a whole multiple of the system page size. The position of the range
@@ -377,7 +371,7 @@ impl<T> Vec64<T> {
 
         let elem = size_of::<T>();
         if elem == 0 {
-            // ZSTs don't touch the allocator. The fallback handles len bookkeeping.
+            // Zero-sized elements have no allocation to remap.
             return false;
         }
 
@@ -804,9 +798,7 @@ impl<T: Display> Display for Vec64<T> {
 
 /// By-value iterator over the elements of a [`Vec64`].
 ///
-/// Alias for `std::vec::IntoIter<T, Vec64Alloc>`. The allocator parameter of
-/// that type is only accepted on nightly Rust, whereas this alias is also
-/// available on stable.
+/// This alias exposes `std::vec::IntoIter<T, Vec64Alloc>` on stable Rust.
 pub type IntoIter<T> = <Vec<T, Vec64Alloc> as IntoIterator>::IntoIter;
 
 impl<T> IntoIterator for Vec64<T> {
@@ -837,9 +829,9 @@ impl<'a, T> IntoIterator for &'a mut Vec64<T> {
 
 /// Returns `true` if the bounds of a size hint do not establish an exact length.
 ///
-/// std has faster paths for iterators that implement the unstable `TrustedLen`
-/// trait, which requires equal bounds, or a lower bound of `usize::MAX` if the
-/// length exceeds it. None of those paths apply when this returns `true`.
+/// A `TrustedLen` iterator reports equal bounds, or `(usize::MAX, None)`
+/// when its length exceeds `usize::MAX`. This check can rule out that
+/// specialisation. An exact hint alone does not establish `TrustedLen`.
 #[inline]
 fn has_unknown_length(lower: usize, upper: Option<usize>) -> bool {
     match upper {
@@ -862,9 +854,8 @@ impl<T> Extend<T> for Vec64<T> {
             return;
         }
         if lower <= self.cap - self.len {
-            // The separate call allows the compiler to keep the `Vec` in registers,
-            // as std does not have to grow it.
-            // SAFETY: the condition above ensures that the capacity is sufficient.
+            // Preserve the spare-capacity check when inlining `Vec::extend`.
+            // SAFETY: the branch establishes the asserted inequality.
             unsafe { assert_unchecked(lower <= self.cap - self.len) };
             self.as_custom_vec(|vec| vec.extend(iter));
             return;

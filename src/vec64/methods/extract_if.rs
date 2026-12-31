@@ -1,5 +1,4 @@
-//! Filtering removal iterator for [`Vec64`], with the behaviour of
-//! `std::vec::ExtractIf`.
+//! Predicate-based removal for [`Vec64`].
 
 use std::fmt::{self, Debug, Formatter};
 use std::ops::Range;
@@ -33,7 +32,8 @@ pub struct ExtractIf<'a, T, F> {
 // SAFETY: `base` points into the vector that is exclusively borrowed by `vec`, and
 // provides the same access.
 unsafe impl<T: Send, F: Send> Send for ExtractIf<'_, T, F> {}
-// SAFETY: as above.
+// SAFETY: shared access permits neither mutation of the vector nor invocation
+// of the predicate.
 unsafe impl<T: Sync, F: Sync> Sync for ExtractIf<'_, T, F> {}
 
 impl<'a, T, F> ExtractIf<'a, T, F> {

@@ -1,15 +1,8 @@
-//! Draining iterator for [`Vec64`], with the behaviour of `std::vec::Drain`.
+//! In-place draining for [`Vec64`] using the standard library's owning iterator.
 //!
-//! ## Structure
-//! - [`Drain`]: std's own by-value iterator, over the drained elements in place
-//! - [`TailGuard`]: moves the tail into place once the iterator is dropped
-//! - [`DrainedRange`]: provides the drained elements as a block of memory
-//!
-//! ## Context
-//! std extends and collects faster from iterators that implement the unstable
-//! `TrustedLen` trait. Its `vec::IntoIter` implements the trait with every
-//! allocator, and adapters such as `map` keep it. Draining through that iterator
-//! provides the same speed on stable Rust.
+//! Using `vec::IntoIter` preserves its `TrustedLen` specialisations on stable
+//! Rust. [`TailGuard`] restores the source vector after the iterator drops its
+//! remaining elements.
 
 use std::alloc::{AllocError, Allocator, Layout};
 use std::any::TypeId;
@@ -23,9 +16,7 @@ use crate::vec64::{IntoIter, Vec64};
 
 /// Iterator over the elements removed by [`Vec64::drain`].
 ///
-/// Alias for `std::vec::IntoIter<T, TailGuard<'a, T>>`. The allocator parameter
-/// of that type is only accepted on nightly Rust, whereas this alias is also
-/// available on stable.
+/// This alias exposes `std::vec::IntoIter<T, TailGuard<'a, T>>` on stable Rust.
 ///
 /// Dropping the iterator removes any elements that were not yielded and moves
 /// the tail into place.
@@ -33,9 +24,9 @@ pub type Drain<'a, T> = <Vec<T, TailGuard<'a, T>> as IntoIterator>::IntoIter;
 
 /// Restores the source vector when a [`Drain`] is dropped.
 ///
-/// This is the allocator parameter of the iterator, which places it after the
-/// remaining elements in drop order. The elements stay in the memory of the
-/// source vector, and this type never provides or frees any memory.
+/// The iterator stores this guard as its allocator so that tail restoration
+/// runs after the remaining drained elements are dropped. The source vector
+/// retains ownership of the allocation.
 pub struct TailGuard<'a, T> {
     /// Source vector, with its length set to the start of the drained range.
     vec: NonNull<Vec64<T>>,
@@ -151,9 +142,6 @@ pub(super) fn is_drain<T, I: Iterator<Item = T>>() -> bool {
 
 /// Returns the remaining elements of `iter` if it is a [`Drain`] or the by-value
 /// iterator of a `Vec64`, which both have them in contiguous memory.
-///
-/// Optimised builds resolve the type at compile time, which leaves no check in
-/// code that uses other iterators.
 #[inline]
 pub(in crate::vec64) fn remaining_slice<T, I: Iterator<Item = T>>(iter: &I) -> Option<&[T]> {
     let iter = &raw const *iter;

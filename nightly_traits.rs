@@ -1,5 +1,5 @@
-//! Implements nightly-only traits. `build.rs` compiles this file to check whether the
-//! compiler provides them.
+//! The build script compiles each trait implementation independently to check
+//! compiler support.
 
 #![crate_type = "lib"]
 #![cfg_attr(trusted_len, feature(trusted_len))]

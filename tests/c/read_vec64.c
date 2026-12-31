@@ -1,4 +1,4 @@
-/* Reads a Vec64<double> in place, using only its documented layout. */
+/* C representation of Rust's Vec64<f64> for the layout test. */
 #include <stddef.h>
 #include <stdint.h>
 

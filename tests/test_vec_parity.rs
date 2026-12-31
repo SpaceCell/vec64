@@ -1,7 +1,5 @@
-//! Compares `Vec64` with the standard library's `Vec`.
-//!
-//! Runs the same code against both types and compares the results,
-//! including lengths, capacities and the state left behind by a panic.
+//! Compares `Vec64` with `Vec`, including capacity growth, drop order and
+//! vector state after unwinding.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -396,7 +394,7 @@ fn splice_matches_std() {
             });
         }
     }
-    // Zero capacity to spare, which reallocates while the tail is in use.
+    // Force reallocation while the splice still needs to preserve the tail.
     same!(V => {
         let mut v = filled!(V, 4, strings(4));
         v.splice(1..2, strings(50));
@@ -425,8 +423,8 @@ fn extract_if_matches_std() {
     }
 }
 
-/// The elements that leak here are reported by Miri unless leak checks are off.
 #[test]
+#[cfg_attr(miri, ignore = "leaks elements intentionally")]
 fn leaked_iterators_match_std() {
     for range in ranges(10) {
         same!(V => {
@@ -804,7 +802,7 @@ fn from_vec_reuses_memory_for_aligned_elements() {
     assert_eq!(v.capacity(), capacity);
     assert_eq!(v[..], copy[..]);
 
-    // The memory grows, shrinks and is freed as any other.
+    // Exercise reallocation and deallocation after transferring the buffer.
     v.extend(strings(100).map(Aligned));
     v.truncate(3);
     v.shrink_to_fit();
@@ -1087,7 +1085,7 @@ fn capacities_match_std_while_growing() {
         }
         (v.to_vec(), capacities)
     });
-    // `Vec64` reserves the upper bound when collecting, and `Vec` the lower bound.
+    // Compare contents when collection starts from different capacity estimates.
     same!(V => (0..1000).filter(|x| x % 3 == 0).collect::<V<_>>().to_vec());
     same!(V => {
         let nested = [vec![1, 2], vec![], vec![3; 40]];

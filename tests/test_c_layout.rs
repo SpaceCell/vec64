@@ -1,7 +1,6 @@
-//! Reads a `Vec64` from C while Rust is using it.
+//! Verifies that C can read the documented `Vec64<f64>` layout in place.
 //!
-//! The C source is compiled into a shared library with the system compiler
-//! and loaded at runtime. It declares the layout independently of the crate.
+//! The test compiles and loads a C library that declares the layout independently.
 
 #![cfg(all(unix, not(miri)))]
 

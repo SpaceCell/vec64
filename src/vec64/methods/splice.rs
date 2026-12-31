@@ -1,4 +1,4 @@
-//! Splicing iterator for [`Vec64`], with the behaviour of `std::vec::Splice`.
+//! Range replacement for [`Vec64`].
 
 use std::fmt::{self, Debug, Formatter};
 #[cfg(trusted_len)]
@@ -55,9 +55,8 @@ impl<I: Iterator> Iterator for Splice<'_, I> {
     #[inline]
     fn fold<B, F: FnMut(B, I::Item) -> B>(mut self, init: B, mut f: F) -> B {
         if !mem::needs_drop::<I::Item>() {
-            // Nothing has to be dropped if `f` panics. The remaining elements can
-            // therefore leave the iterator together, which allows the compiler to
-            // vectorise the loop.
+            // For elements without drop glue, detach the remaining range before
+            // folding so the loop can vectorise without tracking partial consumption.
             let removed = mem::take(&mut self.drain.iter);
             // SAFETY: each element is read once, and is excluded from the vector.
             return removed.fold(init, |acc, element| f(acc, unsafe { ptr::read(element) }));
@@ -301,9 +300,8 @@ impl<T> Drop for RemovedRange<'_, T> {
             return;
         }
 
-        // `Splice` replaces `iter` with an empty slice from outside
-        // the allocation. The offset is therefore only computed when elements
-        // remain.
+        // Only a non-empty iterator supplies a pointer into this allocation.
+        // `Splice::drop` can replace the iterator with an unrelated empty slice.
         let first = iter.as_slice().as_ptr();
         // SAFETY: the remaining elements are initialised and inside the
         // allocation. The pointer is derived from the vector again, because

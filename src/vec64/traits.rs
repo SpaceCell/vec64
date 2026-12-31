@@ -1,10 +1,4 @@
-//! Comparison and conversion traits for [`Vec64`], matching those of `Vec`.
-//!
-//! ## Details
-//! - Comparisons and hashing only use the elements, with the same results as slices,
-//!   arrays and `Vec`.
-//! - `Cow<[T]>` and `Box<[T]>` contain memory from the global allocator, and
-//!   converting them into a `Vec64` moves the elements to a new allocation.
+//! Element-wise comparisons, hashing and conversions for [`Vec64`].
 
 use std::borrow::Cow;
 use std::cmp::Ordering;

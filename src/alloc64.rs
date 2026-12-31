@@ -76,15 +76,8 @@ fn hint_hugepage(ptr: *mut u8, size: usize) {
 #[inline]
 fn hint_hugepage(_ptr: *mut u8, _size: usize) {}
 
-/// Enables `drain`, `splice`, `extract_if` and `peek_mut` on `Vec<T, Alloc64>`, which
-/// std restricts to allocators that implement this trait.
-///
-/// This only applies to a `Vec`, for example after converting a `Vec64` with
-/// `Vec::from`. `Vec64` does not use the trait, and provides its own `drain`,
-/// `splice` and `extract_if` on both stable and nightly Rust.
-///
-/// The trait is unstable. `build.rs` sets `allocator_nightly` when the compiler
-/// provides it.
+/// Enables the standard library's allocator-gated methods on `Vec<T, Alloc64>`
+/// when the compiler supports `AllocatorNightly`.
 #[cfg(allocator_nightly)]
 impl AllocatorNightly for Alloc64 {}
 
