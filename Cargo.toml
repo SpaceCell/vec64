@@ -3,9 +3,9 @@ name = "vec64"
 version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
-description = "High-performance Rust vector type with automatic 64-byte SIMD alignment."
+description = "Fast C-ABI compatible Rust vector with a guaranteed minimum 64-byte SIMD alignment."
 license = "Apache-2.0"
-repository = "https://github.com/pbower/vec64"
+repository = "https://github.com/SpaceCell/vec64"
 
 [dependencies]
 rayon = { version = "1.11.0", optional = true }
@@ -43,13 +43,6 @@ mmap = ["thp"]
 giant_pages = ["mmap"]
 
 # Contiguous append-only vector with stable element addresses.
-# `AppendOnlyVec<T>` exposes `as_slice() -> &[T]` for lock-free reads
-# and `push(value) -> Option<usize>` for concurrent CAS-bounded writes
-# (the reservation phase is lock-free; the in-order commit phase waits
-# for any pending predecessor). Holding `&mut self`, e.g. via
-# `Arc::get_mut`, unlocks `as_mut_slice()` / `iter_mut()` for in-place
-# mutation of existing entries under exclusive access. Used downstream
-# as the value array backing shared categorical dictionaries.
 append_only_vec = []
 
 [lib]
