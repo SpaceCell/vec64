@@ -50,6 +50,8 @@
 pub mod alloc64;
 #[cfg(feature = "append_only_vec")]
 pub mod append_only_vec;
+#[cfg(feature = "c_api")]
+pub mod c_api;
 #[cfg(feature = "global")]
 pub mod global;
 #[cfg(all(feature = "mmap", target_os = "linux"))]

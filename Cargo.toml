@@ -52,6 +52,9 @@ giant_pages = ["mmap"]
 # as the value array backing shared categorical dictionaries.
 append_only_vec = []
 
+# C functions for creating, growing and freeing a Vec64, declared in include/vec64.h
+c_api = []
+
 [lib]
 bench = false
 

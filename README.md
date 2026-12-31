@@ -46,6 +46,8 @@ struct vec64_f64 {
 };
 ```
 
+The `c_api` feature adds C functions for adding and removing elements and for freeing the memory, which are declared in `include/vec64.h`. See `examples/c_abi` for programs in Rust, C, Python and Go that share one vector.
+
 ## License
 
 Copyright Peter G. Bower 2025-2026.

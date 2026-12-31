@@ -1,2 +1,4 @@
 /target
 wasm-test/target/
+examples/c_abi/target/
+examples/c_abi/*/Cargo.lock
