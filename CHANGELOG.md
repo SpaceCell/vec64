@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.6.0] Stable Rust and C layout 2026-12-31.
+## [0.6.0] Stable Rust and C layout - 2026-12-31
 
 `Vec64` now has a fixed layout, and `vec64` builds on stable Rust from version 1.100. The fixed layout means that a `Vec64` can be shared with C, and between Rust programs built with different compiler versions.
 

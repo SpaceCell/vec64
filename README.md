@@ -16,7 +16,7 @@ Alignment applies to the start of the allocation. Actual SIMD performance still 
 
 ```toml
 [dependencies]
-vec64 = "0.4"
+vec64 = "0.6"
 ```
 
 ## Usage

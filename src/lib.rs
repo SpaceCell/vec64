@@ -13,7 +13,7 @@
 //! Enable the `wasm` feature for Web Worker-based parallelism:
 //!
 //! ```toml
-//! vec64 = { version = "0.3", features = ["wasm"] }
+//! vec64 = { version = "0.6", features = ["wasm"] }
 //! ```
 //!
 //! Required build configuration (`.cargo/config.toml`):
