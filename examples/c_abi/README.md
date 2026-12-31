@@ -11,7 +11,7 @@
 | `rust/` | A `Vec64<f64>`, built with a different compiler version |
 | `c/` | A `double` array |
 | `python/` | A NumPy array |
-| `go/` | A `[]float64` slice |
+| `go/` | A `[]float64` slice. The calls to Rust are in the `prices` package |
 
 The library in `prices/` enables the `c_api` feature. This provides the functions in [`vec64.h`](../../include/vec64.h), which C, Python and Go use to add and remove elements and to free the memory.
 

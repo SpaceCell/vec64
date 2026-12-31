@@ -1,3 +1,3 @@
-module prices
+module example
 
 go 1.21
