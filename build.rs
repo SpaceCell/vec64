@@ -8,7 +8,7 @@ const MIN_HUGE_PAGE_BYTES: usize = 4096;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=build_probe.rs");
+    println!("cargo:rerun-if-changed=nightly_traits.rs");
     println!("cargo:rerun-if-env-changed=VEC64_HUGE_PAGE_BYTES");
 
     // `trusted_len` selects faster paths in std for `Vec64::splice`. `allocator_nightly`
@@ -16,7 +16,7 @@ fn main() {
     // allocators in this crate.
     for name in ["trusted_len", "allocator_nightly"] {
         println!("cargo:rustc-check-cfg=cfg({name})");
-        if compiles_probe(name) {
+        if compiler_supports(name) {
             println!("cargo:rustc-cfg={name}");
         }
     }
@@ -53,14 +53,14 @@ fn main() {
     .expect("failed to write huge_page.rs");
 }
 
-/// Returns `true` if the compiler accepts the part of `build_probe.rs` that `name`
-/// selects. This requires a nightly toolchain.
-fn compiles_probe(name: &str) -> bool {
+/// Returns `true` if the compiler provides the nightly trait that `name` selects in
+/// `nightly_traits.rs`.
+fn compiler_supports(name: &str) -> bool {
     let (Some(rustc), Some(out_dir)) = (env::var_os("RUSTC"), env::var_os("OUT_DIR")) else {
         return false;
     };
     Command::new(rustc)
-        .args(["--edition=2024", "--emit=metadata", "--cfg", name, "build_probe.rs", "-o"])
+        .args(["--edition=2024", "--emit=metadata", "--cfg", name, "nightly_traits.rs", "-o"])
         .arg(Path::new(&out_dir).join(format!("{name}.rmeta")))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
