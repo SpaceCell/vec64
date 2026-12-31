@@ -55,6 +55,43 @@ use crate::Vec64Alloc;
 #[repr(transparent)]
 pub struct Vec64<T>(pub Vec<T, Vec64Alloc>);
 
+/// Marker trait for the number types supported by [`Vec64::zeros`].
+///
+/// Implemented for all primitive integers, `f32` and `f64`.
+///
+/// # Safety
+///
+/// Implement this trait only for types where all-zero bits represent a valid value.
+pub unsafe trait ZeroBits {}
+
+macro_rules! impl_zero_bits {
+    ($($t:ty),*) => {$(
+        // SAFETY: All-zero bits represent the number zero.
+        unsafe impl ZeroBits for $t {}
+    )*};
+}
+
+impl_zero_bits!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+
+impl<T: ZeroBits> Vec64<T> {
+    /// Creates a vector of `len` zeros.
+    ///
+    /// Memory is allocated through [`Vec64::zeroed`]. The [`ZeroBits`] bound limits `T` to
+    /// number types, which makes this method safe to call.
+    ///
+    /// ```
+    /// use vec64::Vec64;
+    ///
+    /// let counts = Vec64::<u64>::zeros(3);
+    /// assert_eq!(counts.as_slice(), [0, 0, 0]);
+    /// ```
+    #[inline]
+    pub fn zeros(len: usize) -> Self {
+        // SAFETY: `ZeroBits` guarantees that all-zero bits represent a valid `T`.
+        unsafe { Self::zeroed(len) }
+    }
+}
+
 impl<T> Vec64<T> {
     #[inline]
     pub fn new() -> Self {
@@ -908,6 +945,23 @@ mod tests {
         assert_eq!(v.as_ptr() as usize % 64, 0);
         let empty: Vec64<u32> = unsafe { Vec64::zeroed(0) };
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn zeros_reads_as_zeros_for_every_number_type() {
+        macro_rules! check {
+            ($($t:ty),*) => {$(
+                for len in [0, 1, 1000] {
+                    let v = Vec64::<$t>::zeros(len);
+                    assert_eq!(v.len(), len);
+                    assert_eq!(v.capacity(), len);
+                    assert!(v.iter().all(|&x| x == 0 as $t));
+                    // Alignment only applies to vectors that allocate memory
+                    assert!(len == 0 || v.as_ptr() as usize % 64 == 0);
+                }
+            )*};
+        }
+        check!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
     }
 
     #[cfg(feature = "parallel_proc")]
