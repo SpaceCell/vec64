@@ -57,6 +57,10 @@ pub struct Vec64<T>(pub Vec<T, Vec64Alloc>);
 
 /// Marker trait for the number types supported by [`Vec64::zeros`].
 ///
+/// This exists as zero initiation can be faster when simply making all the bits zero.
+/// For certain types, this is an invalid operation, hence the marker trait help avoid
+/// unsafe propagating for every call-site once implemented for a given type.
+///
 /// Implemented for all primitive integers, `f32` and `f64`.
 ///
 /// # Safety
