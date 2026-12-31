@@ -14,6 +14,7 @@
 - `extend` accepts references to `Copy` types, for example `v.extend(&[1, 2])`.
 - `Vec64::new` can be called in constants.
 - `Vec64::zeros` creates a vector of zeros for the primitive number types. The `ZeroBits` trait marks the types that support it, and can be implemented for other types where all-zero bits are a valid value.
+- `CVec` - Has the same fixed C layout as `Vec64`, but uses the program's global allocator without requiring 64-byte alignment. It is for small collections where `Vec` would normally be used but a stable layout guarantee across compiler versions is required. At the time of writing this last changed in regular `Vec` in Rust 1.76 in February 2024. `CVec` is ergonomically compatible with `Vec` and returns it where possible (at zero-cost).
 
 ### Changed
 - Converting a `Vec` reuses its memory when the elements are aligned to at least 64 bytes. With the `mmap` feature, sizes that use a memory mapping are still copied.
