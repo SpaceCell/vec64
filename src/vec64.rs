@@ -68,10 +68,10 @@ pub use methods::{Drain, ExtractIf, Splice, TailGuard};
 ///   temporal locality or benefit random-access patterns.
 ///
 /// ## Layout
-/// The fields are always the pointer, length and capacity, in that order, each the size of a
-/// pointer. Code built with another compiler or in C can therefore read them in place. The
-/// pointer is never null, and is dangling when nothing is allocated. The capacity is counted
-/// in elements, and is `usize::MAX` for zero-sized elements.
+/// - The fields are always the pointer, length and capacity, in that order, and each are the size of a
+/// pointer. Code built with another compiler or in C can therefore read them in place. 
+/// - The pointer is never null, and is dangling when nothing is allocated. 
+/// - Capacity is counted in elements, and is `usize::MAX` for zero-sized elements.
 #[repr(C)]
 pub struct Vec64<T> {
     ptr: NonNull<T>,
