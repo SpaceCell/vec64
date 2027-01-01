@@ -263,35 +263,35 @@ impl<T> AppendOnlyVec<T> {
         self.count() == 0
     }
 
-    /// Append `value`. Returns the assigned index, or `None` if the
+    /// Appends `value`, returning its assigned index or `None` if the
     /// pre-allocated capacity is exhausted.
     ///
-    /// Concurrent-safe. Multiple writers can call this from different
-    /// threads simultaneously - each claims a distinct slot by adding one to
-    /// `reserved`. The reservation phase is wait-free. Writers that find the
-    /// store full return `None`, and no slot is leaked.
+    /// Supports concurrent writers without mutex-based synchronisation.
+    /// Each writer reserves an exclusive slot by atomically incrementing
+    /// `reserved`. The reservation phase is wait-free, and reservations
+    /// beyond the allocated capacity are rejected without losing valid slots.
     ///
-    /// Slots are committed in claim order via the `published` counter:
-    /// after writing the value, a writer commits its slot if it is next,
-    /// along with every ready slot after it. Otherwise it marks its slot as
-    /// ready, and waits until the slot is committed by itself or another
-    /// writer. The value is therefore readable by every thread when `push`
+    /// Publication proceeds in reservation order through the `published`
+    /// counter. After initialising its value, a writer publishes its slot and
+    /// any subsequent contiguous ready slots if it is next in sequence.
+    /// Otherwise, it marks its slot as ready and waits for publication by
+    /// itself or another writer. The value is visible to readers when `push`
     /// returns.
     ///
-    /// This commit phase is *not* lock-free in the formal sense - a
-    /// successor depends on its predecessors' values, so a writer preempted
-    /// between reserving a slot and marking it will stall every higher-index
-    /// writer until it resumes. In practice this is bounded by the cost of
-    /// the `MaybeUninit::write` between reservation and commit, which is
-    /// short for the value types used here.
+    /// The publication phase is not lock-free. A writer suspended between
+    /// reservation and readiness marking prevents subsequent slots from being
+    /// published until it resumes. The work within this interval is minimal,
+    /// consisting primarily of the `MaybeUninit::write` operation.
     ///
-    /// Waiting writers spin briefly via `std::hint::spin_loop`, which hints
-    /// hardware backoff (e.g. PAUSE on x86). They then yield their core, and
-    /// after that sleep between checks, for up to 1 ms at a time.
+    /// Waiting writers initially use `std::hint::spin_loop` to issue a
+    /// processor-specific spin-wait hint (e.g. PAUSE on x86). Extended waits
+    /// progressively yield execution and sleep between checks, with sleep
+    /// intervals capped at 1 ms.
     pub fn push(&self, value: T) -> Option<usize> {
-        // Step 1: claim a slot. The first check keeps pushes to a full
-        // store from advancing `reserved` without limit. The second one is
-        // for writers that saw room at the same time as others.
+        // Reserve an exclusive slot. The initial capacity check prevents
+        // repeated calls against a full vector from advancing `reserved`.
+        // The second check handles concurrent reservations that exhaust
+        // the remaining capacity.
         let cap = self.slots.len();
         if self.reserved.0.load(Ordering::Relaxed) >= cap {
             return None;
@@ -301,25 +301,24 @@ impl<T> AppendOnlyVec<T> {
             return None;
         }
 
-        // Step 2: write the value into our exclusively-claimed slot.
-        // SAFETY: idx < cap by the check above; no other thread can
-        // claim this idx because `reserved` has already moved past it.
-        // Readers and other writers do not access the slot until it is
-        // marked or published, which happens below.
+        // Initialise the reserved slot.
+        // SAFETY: The preceding capacity check establishes that `idx < cap`.
+        // The atomic reservation guarantees exclusive ownership of the slot.
+        // Neither readers nor other writers can access its value before
+        // readiness marking or publication.
         unsafe {
             (*self.slots[idx].get()).write(value);
         }
 
-        // Step 3: commit our slot if every predecessor has committed.
-        // Otherwise, leave that to whoever commits the predecessors, or
-        // to ourselves once we are next.
+        // Publish immediately if all preceding slots have been published.
+        // Otherwise, defer publication until the preceding slots are ready.
         if self.published.load(Ordering::Acquire) == idx {
-            // Our slot is not marked, so no other thread can commit it, and
-            // `published` stays at `idx` until this store.
+            // The slot has not been marked, so no other writer can publish
+            // it. The publication boundary remains at `idx` until this store.
             //
-            // `Release` store synchronises with the `Acquire` load in
-            // readers (`count`, `as_slice`, `get`) so the values of all
-            // slots below `end` are visible to any reader that observes it.
+            // The `Release` store synchronises with `Acquire` loads in
+            // readers (`count`, `as_slice`, `get`), making all initialised
+            // values below `end` visible to readers observing this boundary.
             let end = self.ready_end(idx + 1);
             self.published.store(end, Ordering::Release);
         } else {
@@ -329,12 +328,13 @@ impl<T> AppendOnlyVec<T> {
         Some(idx)
     }
 
-    /// Returns the first slot from `idx` onwards that is not marked as ready.
+    /// Returns the exclusive upper bound of the contiguous ready range
+    /// beginning at `idx`, limited by the allocated capacity.
     #[inline]
     fn ready_end(&self, mut idx: usize) -> usize {
-        // `Acquire` pairs with the `Release` store in `mark`, which follows
-        // the write of the value. The bound also keeps `idx + 1` from
-        // overflowing.
+        // The `Acquire` load synchronises with the `Release` store in
+        // `mark`, establishing visibility of the initialised value.
+        // The capacity bound also ensures that `idx + 1` cannot overflow.
         while idx < self.slots.len()
             && self.marks.0[idx % MARKS].load(Ordering::Acquire) == idx + 1
         {
@@ -343,12 +343,14 @@ impl<T> AppendOnlyVec<T> {
         idx
     }
 
-    /// Marks slot `idx` as ready. Its value must be written. `published` is a
-    /// count that was read earlier, and does not exceed `idx`.
+    /// Marks an initialised slot `idx` as ready for publication.
     ///
-    /// Returns false, without marking the slot, if it is `MARKS` slots or more
-    /// ahead of `published`. Its entry may then still be in use for an earlier
-    /// slot.
+    /// `published` is a previously observed publication boundary that must
+    /// not exceed `idx`.
+    ///
+    /// Returns `false` without modifying the readiness entry if the distance
+    /// from `published` is greater than or equal to `MARKS`, as the entry may
+    /// still be associated with an earlier unpublished slot.
     #[inline]
     fn mark(&self, idx: usize, published: usize) -> bool {
         if idx - published >= MARKS {
@@ -358,15 +360,19 @@ impl<T> AppendOnlyVec<T> {
         true
     }
 
-    /// Commits slot `next`, which is marked, and every ready slot after it.
-    /// Does nothing if another thread has committed it already.
+    /// Publishes the marked slot `next` and all subsequent contiguous ready
+    /// slots in a single atomic operation.
+    ///
+    /// Publication is skipped if another writer has already advanced the
+    /// publication boundary beyond `next`.
     #[inline]
     fn publish_marked(&self, next: usize) {
         let end = self.ready_end(next + 1);
-        // A failure means that `published` has moved past `next`. On success,
-        // `Release` has the same purpose as in `push`. The callers have read
-        // `next` from `published` with `Acquire`, which covers the values of
-        // the slots before it.
+        // A failed exchange indicates that another writer has advanced the
+        // publication boundary. On success, `Release` ordering establishes
+        // visibility of the newly published values. Callers obtain `next`
+        // through an `Acquire` load of `published`, preserving visibility
+        // of all previously published values.
         let _ = self.published.compare_exchange(
             next,
             end,
@@ -375,8 +381,10 @@ impl<T> AppendOnlyVec<T> {
         );
     }
 
-    /// Waits until slot `idx`, which is written, is committed. Commits it
-    /// if it is next.
+    /// Waits for the initialised slot `idx` to be published, attempting
+    /// publication directly when the slot is next in sequence.
+    ///
+    /// Uses a bounded spin-wait before transitioning to extended backoff.
     fn wait_until_published(&self, idx: usize) {
         let mut marked = false;
         for _ in 0..SPINS {
@@ -388,12 +396,14 @@ impl<T> AppendOnlyVec<T> {
         self.wait_longer(idx, marked);
     }
 
-    /// Makes one check for a waiting writer, and returns true once its slot
-    /// `idx` is committed.
+    /// Performs a single publication check for slot `idx`.
     ///
-    /// Marks the slot when it is close enough to the committed ones, and
-    /// commits it when it is next. With `help`, this also commits slots of
-    /// other writers that are next and ready.
+    /// Returns `true` once the slot has been published. Otherwise, attempts
+    /// to mark the slot when it falls within the readiness window and
+    /// publish it when it is next in sequence.
+    ///
+    /// When `help` is enabled, the writer also attempts to publish contiguous
+    /// ready slots belonging to other writers.
     #[inline]
     fn check_published(&self, idx: usize, marked: &mut bool, help: bool) -> bool {
         let next = self.published.load(Ordering::Acquire);
@@ -403,7 +413,8 @@ impl<T> AppendOnlyVec<T> {
         if !*marked {
             *marked = self.mark(idx, next);
         }
-        // Our slot is marked if it is next, as the distance is then zero.
+        // When `next == idx`, the distance from the publication boundary
+        // is zero, guaranteeing that readiness marking succeeds.
         if next == idx || (help && self.ready_end(next) > next) {
             self.publish_marked(next);
             return self.published.load(Ordering::Acquire) > idx;
@@ -411,12 +422,16 @@ impl<T> AppendOnlyVec<T> {
         false
     }
 
-    /// Continues to wait after spinning. The writer of the next slot has
-    /// probably lost its core. Yielding lets it run, and helping commits the
-    /// ready slots without it.
+    /// Applies progressive backoff after the initial spin-wait phase.
     ///
-    /// Sleeping writers are not woken when their slot is committed. Others do
-    /// not depend on them, because any writer can commit a marked slot.
+    /// Yielding execution allows preempted writers an opportunity to resume,
+    /// particularly under thread oversubscription. Cooperative publication
+    /// allows other writers to advance the publication boundary independently
+    /// of the original writer of a marked slot.
+    ///
+    /// Sleeping writers observe publication on their next check rather than
+    /// through explicit wake-up notifications. Publication of marked slots
+    /// does not depend on their original writers remaining scheduled.
     #[cold]
     fn wait_longer(&self, idx: usize, mut marked: bool) {
         for _ in 0..YIELDS {
@@ -428,19 +443,21 @@ impl<T> AppendOnlyVec<T> {
         let mut pause = SHORTEST_SLEEP;
         while !self.check_published(idx, &mut marked, true) {
             if cfg!(target_family = "wasm") {
-                // The main thread of a browser cannot sleep.
+                // Browser main threads do not support blocking sleep.
                 spin_loop();
                 continue;
             }
             sleep(pause);
-            // Slots that are not marked yet can only be committed by their
-            // own writer, which keeps checking often until then.
+            // Maintain short polling intervals until the slot is marked,
+            // as publication still depends on its original writer.
+            // Apply bounded exponential backoff once cooperative
+            // publication becomes possible.
             if marked {
                 pause = (pause * 2).min(LONGEST_SLEEP);
             }
         }
     }
-
+    
     /// Returns the published prefix as a contiguous slice. Lock-free.
     /// The slice covers all slots committed at the moment of the call;
     /// commits happening concurrently with this call may publish new
