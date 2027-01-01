@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! # AppendOnlyVec — Contiguous, concurrent, append-only vector
+//! # AppendOnlyVec - Contiguous, concurrent, append-only vector
 //!
 //! Storage consists of a single contiguous allocation with a fixed capacity
 //! established at construction. The backing buffer is never reallocated,
