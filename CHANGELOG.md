@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.1] - 2027-01-01
+
+### Changed
+- Reworked the underlying storage of `AppendOnlyVec` around `Vec64`, establishing a fixed C ABI-compatible memory layout.
+- Improved concurrent append performance in `AppendOnlyVec::push` through batched publication of pending values, reducing coordination overhead under contention.
+
+### Fixed
+- Resolved a concurrency issue in `AppendOnlyVec::push` that could cause execution to stall when the number of threads exceeded the available CPU cores.
+
 ## [0.6.0] Stable Rust and C layout - 2026-12-31
 
 `Vec64` now has a fixed layout, and `vec64` builds on stable Rust from version 1.100. The fixed layout means that a `Vec64` can be shared with C, and between Rust programs built with different compiler versions.

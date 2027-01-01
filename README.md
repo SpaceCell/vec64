@@ -1,12 +1,10 @@
 # Vec64
 
-A Rust vector with a 64-byte-aligned allocation, designed for SIMD and high-performance data processing.
-
-> **Requires Rust 1.100 or later.**
+Rust vector with a 64-byte-aligned allocator for SIMD and high-performance data processing.
 
 ## Overview
 
-`Vec64<T>` provides a familiar, `Vec`-like interface while guaranteeing that the allocation begins on a 64-byte boundary. This supports cache-line alignment and wide SIMD operations, including AVX-512.
+`Vec64<T>` is a familiar drop-in `Vec` replacement that guarantees that the allocation begins on a 64-byte boundary. It supports cache-line alignment and wide SIMD operations, including AVX-512. It is practically as fast as `Vec`, and also includes options like using `mmap` allocations as its backing memory.
 
 Alignment applies to the start of the allocation. Actual SIMD performance still depends on element layout, access patterns and the generated instructions.
 
@@ -36,7 +34,7 @@ let values = Vec64::from_slice(&[1, 2, 3]);
 
 ## Layout
 
-`Vec64<T>` is `#[repr(C)]`, and stores its pointer, length and capacity in that order. Code built with another compiler, or written in C, can read a `Vec64` in place:
+1. `Vec64<T>` is `#[repr(C)]`, and stores its pointer, length and capacity in that order. Code built with another compiler, or written in C, can read a `Vec64` in place:
 
 ```c
 struct vec64_f64 {
@@ -46,12 +44,14 @@ struct vec64_f64 {
 };
 ```
 
+2. `CVec` is a drop in replacement for `Vec` intended to sit on structs only for the consistent C-ABI layout but otherwise 'be' a `Vec` at zero-cost once passed by from_raw_parts. It is for small allocations where the 64 bytes pads memory too much. 
+
 ## License
 
-Copyright Peter G. Bower 2025-2026.
+Copyright Peter G. Bower 2025-2027.
 
 Licensed under the Apache License 2.0.
 
 ## SpaceCell
 
-`Vec64` is maintained by [SpaceCell](https://spacecell.com) and forms part of its open-source foundation for high-performance data computing.
+`Vec64` is from [SpaceCell](https://spacecell.com) and forms part of its open-source foundation for high-performance data computing.

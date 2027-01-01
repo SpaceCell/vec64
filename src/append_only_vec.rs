@@ -1,4 +1,4 @@
-// Copyright 2026 Peter Garfield Bower
+// Copyright 2026-2027 Peter G. Bower
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,62 +12,193 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! # **AppendOnlyVec** - *Contiguous concurrent append-only Vec*
+//! # AppendOnlyVec - Contiguous, concurrent, append-only vector
 //!
-//! Storage is a single contiguous allocation sized at construction.
-//! The buffer is never reallocated, so element addresses remain stable
-//! for the vector's lifetime. `Dictionary` can therefore hand out `&str`
-//! borrows tied to `&self` against the published prefix without any
-//! reader-side lock or guard.
+//! Storage consists of a single contiguous allocation with a fixed capacity
+//! established at construction. The backing buffer is never reallocated,
+//! ensuring stable element addresses throughout the vector's lifetime.
+//! This allows `Dictionary` to return `&str` references with lifetimes tied
+//! to `&self` over the published region without reader-side synchronisation
+//! guards or locks.
 //!
 //! ## Concurrency model
-//! - **Reads**: wait-free. `as_slice`, `get`, and `iter` observe the
-//!   published prefix `[0, published)` using an `Acquire` load of the
-//!   publish counter, then read directly from the contiguous buffer.
-//!   Readers never inspect reserved-but-unpublished slots.
 //!
-//! - **Writes**: concurrent, with a lock-free reservation phase and an
-//!   ordered, blocking publication phase. A writer first claims a slot
-//!   using a cap-bounded `compare_exchange_weak` loop on `reserved`,
-//!   then writes the value into that exclusively-owned slot. To preserve
-//!   a contiguous readable prefix, writers publish in reservation order:
-//!   each writer waits until all lower-indexed slots have been published,
-//!   then advances `published` with a `Release` store.
+//! - **Reads:** Wait-free. `as_slice`, `get` and `iter` establish a
+//!   snapshot of the published range `[0, published)` through an `Acquire`
+//!   load of the publication counter. Readers access the contiguous buffer
+//!   directly and never observe reserved but unpublished slots.
 //!
-//! No mutex is taken on the read or write path. However, `push` as a
-//! whole is not lock-free: if a writer is paused after reserving a slot
-//! but before publishing it, later writers must wait for that predecessor
-//! before they can publish.
+//! - **Writes:** Concurrent, comprising a lock-free reservation phase and
+//!   an ordered, blocking publication phase. Each writer atomically
+//!   increments `reserved`, subject to capacity checks, to obtain an
+//!   exclusive slot in which to initialise its value. Slots are published
+//!   in reservation order to maintain a contiguous, fully initialised
+//!   readable region. `push` returns once its slot has been published.
+//!
+//! Neither the read nor the write path acquires a mutex. However, `push`
+//! is not strictly lock-free: a writer suspended between reservation and
+//! readiness marking may prevent subsequent writers from completing
+//! publication until that slot becomes ready.
+//!
+//! ## Batched publication
+//!
+//! Writers whose slots are not next in publication order mark their slots as ready
+//! and wait. The writer of the next slot publishes its own slot and all subsequent
+//! contiguous ready slots in a single atomic store, releasing the corresponding
+//! waiting writers.
+//!
+//! Waiting writers can also publish contiguous ready slots. This ensures progress
+//! under thread oversubscription, where the writer of the next slot may not be
+//! scheduled. During extended waits, writers yield execution before sleeping
+//! between subsequent checks.
+//!
+//! `marks` is a circular array of `MARKS` readiness entries. Entry `i % MARKS`
+//! contains `i + 1` when slot `i` is ready for publication.
+//!
+//! ### Publication invariants
+//!
+//! 1. **Exclusive slot ownership.** Each reservation increments `reserved`,
+//!    ensuring that every writer receives a unique slot index.
+//!
+//! 2. **Readiness implies initialisation.** A readiness mark is stored only after
+//!    the corresponding value has been written. Encoding the slot index as
+//!    `i + 1` distinguishes it from previous uses of the same entry and reserves
+//!    zero as the initial, unmarked state.
+//!
+//! 3. **Readiness marks remain valid until publication.** Slots sharing a
+//!    readiness entry are separated by at least `MARKS` positions. A writer may
+//!    only mark slot `i` while `i - published < MARKS`, ensuring that any
+//!    previous slot associated with the entry has already been published.
+//!
+//! 4. **Publication is contiguous and monotonic.** Only two operations advance
+//!    `published`. Both begin at the current publication boundary `p` and
+//!    terminate at the first slot that is not ready. Every slot in the published
+//!    range has either been initialised by the publishing thread or verified
+//!    through its readiness mark.
+//!
+//!    - The writer of slot `p` uses an atomic store if it has not marked its
+//!      slot. Without a readiness mark, no other thread can publish `p`, so
+//!      the publication boundary remains unchanged until the store.
+//!    - If slot `p` has been marked, multiple writers may attempt publication.
+//!      They use `compare_exchange` with `p` as the expected value, ensuring
+//!      that only one succeeds.
+//!
+//!    Consequently, `published` advances monotonically, without gaps or
+//!    duplicate publication.
+//!
+//! ### Memory ordering
+//!
+//! Initialisation of each value happens before its publication. The publishing
+//! thread either initialised the value directly or observed its readiness mark
+//! through an `Acquire` load, synchronising with the `Release` store performed
+//! after initialisation.
+//!
+//! The publishing thread also observes the preceding publication boundary
+//! through an `Acquire` load of `published`. This establishes a transitive
+//! happens-before relationship with the initialisation of all previously
+//! published values.
+//!
+//! The updated publication boundary is stored with `Release` ordering.
+//! Readers observing this boundary, or a subsequent boundary, through an
+//! `Acquire` load are therefore guaranteed to observe all initialised values
+//! within the published range.
+//!
+//! These guarantees are independent of the width of `usize`. Slot indices
+//! remain below the capacity, which is bounded by `isize::MAX`. Although
+//! `reserved` may exceed capacity by the number of concurrent writers, the
+//! counters cannot overflow on 32-bit targets.
+//!
+//! ### Interrupted writers
+//!
+//! No potentially panicking operations occur between slot reservation and
+//! marking or publication.
+//!
+//! If a thread is externally terminated during this interval, subsequent
+//! calls to `push` wait for the missing slot, yielding and sleeping rather
+//! than continuously spinning.
+//!
+//! Once a readiness mark has been stored, publication is no longer dependent
+//! on the original writer. Other writers can publish the slot, allowing
+//! concurrent append operations to continue.
 //!
 //! ## Capacity
+//!
 //! Capacity is fixed at construction. `push` returns `None` once the
-//! pre-allocated cap is reached. The cap check is inside the `reserved`
-//! CAS loop, so the configured capacity is honoured exactly, including
-//! under heavy multi-writer contention. A failed CAS never advances
-//! `reserved`, so no slot is leaked.
+//! pre-allocated capacity is exhausted.
+//!
+//! Each writer checks `reserved` against the capacity before atomically
+//! incrementing it to obtain a slot index. If concurrent writers exhaust
+//! the remaining capacity between these operations, any reservation outside
+//! the allocated range is rejected. The configured capacity is therefore
+//! strictly enforced, even under heavy multi-writer contention.
+//!
+//! `reserved` may exceed capacity by at most one increment per writer that
+//! passed the initial capacity check before exhaustion. Subsequent calls
+//! detect exhaustion during the initial check, preventing further increments.
+//! No allocated slots are lost, as out-of-range indices do not correspond
+//! to valid storage locations.
 
 use std::cell::UnsafeCell;
-use std::mem::MaybeUninit;
+use std::hint::spin_loop;
+use std::mem::{MaybeUninit, offset_of};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{sleep, yield_now};
+use std::time::Duration;
+
+use crate::Vec64;
+
+/// Number of slots after the published ones that can be marked as ready.
+/// Writers further ahead wait until they are within this distance.
+const MARKS: usize = 64;
+
+/// Number of checks before a waiting writer starts to yield its core.
+const SPINS: usize = 100;
+
+/// Number of checks, with a yield after each, before a waiting writer sleeps.
+const YIELDS: usize = 100;
+
+/// First sleep of a waiting writer. Each one is twice as long as the last, up to
+/// `LONGEST_SLEEP`.
+const SHORTEST_SLEEP: Duration = Duration::from_micros(50);
+const LONGEST_SLEEP: Duration = Duration::from_millis(1);
+
+/// Value on a cache line of its own. Writers that change it do not slow down
+/// access to the fields around it.
+#[repr(C, align(64))]
+struct CacheLine<T>(T);
 
 /// Lock-free append-only vector with a fixed contiguous buffer. See
 /// module documentation for the concurrency model.
+#[repr(C)]
 pub struct AppendOnlyVec<T> {
     /// Pre-allocated slot buffer. Length is fixed at construction;
     /// never resized. Slots at indices `[0, published)` are fully
     /// initialised; later indices are `MaybeUninit`.
-    slots: Box<[UnsafeCell<MaybeUninit<T>>]>,
-    /// Slot claims. Writers advance via a cap-bounded
-    /// `compare_exchange_weak` loop; a failed CAS leaves the counter
-    /// untouched, so the cap is enforced exactly.
-    reserved: AtomicUsize,
-    /// Published prefix length. Writers commit by `Release`-storing
-    /// `idx + 1` once their predecessors have committed; readers see
-    /// only the published prefix via `Acquire` loads. The published
-    /// prefix is contiguous - readers can return `&[T]`
-    /// covering it.
+    slots: Vec64<UnsafeCell<MaybeUninit<T>>>,
+    /// Published prefix length. Writers commit by advancing it over
+    /// every ready slot with `Release`; readers see only the published
+    /// prefix via `Acquire` loads. The published prefix is contiguous -
+    /// readers can return `&[T]` covering it.
     published: AtomicUsize,
+    /// Slot claims. Writers add one each. This passes the capacity by at
+    /// most the number of writers that see room for the last slots at the
+    /// same time. Indices from the capacity upwards refer to no slot.
+    reserved: CacheLine<AtomicUsize>,
+    /// Slots that are written but not published yet. Entry `i % MARKS`
+    /// is `i + 1` when slot `i` is ready.
+    marks: CacheLine<[AtomicUsize; MARKS]>,
 }
+
+// Compile-time checks for the C-ABI compatible layout.
+const _: () = {
+    let word = size_of::<usize>();
+    assert!(size_of::<AppendOnlyVec<u64>>() == 128 + MARKS * word);
+    assert!(align_of::<AppendOnlyVec<u64>>() == 64);
+    assert!(offset_of!(AppendOnlyVec<u64>, slots) == 0);
+    assert!(offset_of!(AppendOnlyVec<u64>, published) == 3 * word);
+    assert!(offset_of!(AppendOnlyVec<u64>, reserved) == 64);
+    assert!(offset_of!(AppendOnlyVec<u64>, marks) == 128);
+};
 
 impl<T> Default for AppendOnlyVec<T> {
     /// Empty vector with zero capacity. Use [`with_capacity`] to size it.
@@ -88,25 +219,29 @@ impl<T> AppendOnlyVec<T> {
     /// dictionaries this avoids tens of megabytes of resident memory
     /// per instance.
     pub fn with_capacity(cap: usize) -> Self {
-        let mut v: Vec<UnsafeCell<MaybeUninit<T>>> = Vec::with_capacity(cap);
+        // Only zero-sized values could have a larger capacity. The limit leaves
+        // room for `reserved` to pass the capacity without wrapping.
+        assert!(cap <= isize::MAX as usize, "capacity overflow");
+        let mut v: Vec64<UnsafeCell<MaybeUninit<T>>> = Vec64::with_capacity(cap);
         // SAFETY: `UnsafeCell<MaybeUninit<T>>` is layout-equivalent to
         // `T` (both `UnsafeCell` and `MaybeUninit` are repr-transparent)
         // and accepts any bit pattern as a valid value: `MaybeUninit`
         // by definition imposes no validity invariant on its bytes,
         // and `UnsafeCell` adds none.
         //
-        // The Vec's allocation is sized to `cap` by `with_capacity`.
+        // The Vec64's allocation is sized to `cap` by `with_capacity`.
         // `set_len(cap)` updates the length tag and never reads or writes the contents.
-        // On Drop the Vec iterates these elements, but `UnsafeCell<MaybeUninit<_>>`
+        // On Drop the Vec64 iterates these elements, but `UnsafeCell<MaybeUninit<_>>`
         // has no Drop impl that touches the inner, so uninitialised
         // slots are not read.
         //
         // Pages remain uncommitted until first write.
         unsafe { v.set_len(cap); }
         Self {
-            slots: v.into_boxed_slice(),
-            reserved: AtomicUsize::new(0),
+            slots: v,
             published: AtomicUsize::new(0),
+            reserved: CacheLine(AtomicUsize::new(0)),
+            marks: CacheLine([const { AtomicUsize::new(0) }; MARKS]),
         }
     }
 
@@ -128,72 +263,201 @@ impl<T> AppendOnlyVec<T> {
         self.count() == 0
     }
 
-    /// Append `value`. Returns the assigned index, or `None` if the
+    /// Appends `value`, returning its assigned index or `None` if the
     /// pre-allocated capacity is exhausted.
     ///
-    /// Concurrent-safe. Multiple writers can call this from different
-    /// threads simultaneously - each claims a distinct slot via a
-    /// cap-bounded `compare_exchange_weak` on `reserved`. The reservation
-    /// phase is lock-free: a failed CAS never advances the counter, so
-    /// the cap is enforced exactly and no slot is leaked.
+    /// Supports concurrent writers without mutex-based synchronisation.
+    /// Each writer reserves an exclusive slot by atomically incrementing
+    /// `reserved`. The reservation phase is wait-free, and reservations
+    /// beyond the allocated capacity are rejected without losing valid slots.
     ///
-    /// Writers commit their slot in claim order via the `published`
-    /// counter: after writing the value, a writer spins on `published`
-    /// until its predecessor has committed, then `Release`-stores its own
-    /// commit. This commit phase is *not* lock-free in the formal sense -
-    /// a successor depends on its predecessor's commit, so a writer
-    /// preempted between reserving and publishing will stall every
-    /// higher-index writer until it resumes. In practice this is bounded
-    /// by the cost of the `MaybeUninit::write` between reservation and
-    /// commit, which is short for the value types used here.
+    /// Publication proceeds in reservation order through the `published`
+    /// counter. After initialising its value, a writer publishes its slot and
+    /// any subsequent contiguous ready slots if it is next in sequence.
+    /// Otherwise, it marks its slot as ready and waits for publication by
+    /// itself or another writer. The value is visible to readers when `push`
+    /// returns.
     ///
-    /// The spin loop uses `std::hint::spin_loop` to hint hardware backoff
-    /// (e.g. PAUSE on x86) without parking the thread.
+    /// The publication phase is not lock-free. A writer suspended between
+    /// reservation and readiness marking prevents subsequent slots from being
+    /// published until it resumes. The work within this interval is minimal,
+    /// consisting primarily of the `MaybeUninit::write` operation.
+    ///
+    /// Waiting writers initially use `std::hint::spin_loop` to issue a
+    /// processor-specific spin-wait hint (e.g. PAUSE on x86). Extended waits
+    /// progressively yield execution and sleep between checks, with sleep
+    /// intervals capped at 1 ms.
     pub fn push(&self, value: T) -> Option<usize> {
-        // Step 1: claim a slot via cap-bounded CAS. A failed CAS
-        // never advances `reserved`, so a cap overshoot can't leak.
-        let idx = {
-            let mut cur = self.reserved.load(Ordering::Relaxed);
-            loop {
-                if cur >= self.slots.len() {
-                    return None;
-                }
-                match self.reserved.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break cur,
-                    Err(actual) => cur = actual,
-                }
-            }
-        };
+        // Reserve an exclusive slot. The initial capacity check prevents
+        // repeated calls against a full vector from advancing `reserved`.
+        // The second check handles concurrent reservations that exhaust
+        // the remaining capacity.
+        let cap = self.slots.len();
+        if self.reserved.0.load(Ordering::Relaxed) >= cap {
+            return None;
+        }
+        let idx = self.reserved.0.fetch_add(1, Ordering::Relaxed);
+        if idx >= cap {
+            return None;
+        }
 
-        // Step 2: write the value into our exclusively-claimed slot.
-        // SAFETY: idx < cap by the CAS bound; no other thread can
-        // claim this idx because `reserved` has already moved past it.
+        // Initialise the reserved slot.
+        // SAFETY: The preceding capacity check establishes that `idx < cap`.
+        // The atomic reservation guarantees exclusive ownership of the slot.
+        // Neither readers nor other writers can access its value before
+        // readiness marking or publication.
         unsafe {
             (*self.slots[idx].get()).write(value);
         }
 
-        // Step 3: wait for predecessors to commit, then commit our
-        // slot. Predecessors hold lower idx values; each commits by
-        // bumping `published` from N to N+1 in claim order. Once
-        // `published` reaches `idx`, our slot is the next to commit.
-        // Spin-wait via `spin_loop` hints the hardware to back off
-        // (e.g., issue PAUSE on x86) without parking the thread.
-        while self.published.load(Ordering::Acquire) != idx {
-            std::hint::spin_loop();
+        // Publish immediately if all preceding slots have been published.
+        // Otherwise, defer publication until the preceding slots are ready.
+        if self.published.load(Ordering::Acquire) == idx {
+            // The slot has not been marked, so no other writer can publish
+            // it. The publication boundary remains at `idx` until this store.
+            //
+            // The `Release` store synchronises with `Acquire` loads in
+            // readers (`count`, `as_slice`, `get`), making all initialised
+            // values below `end` visible to readers observing this boundary.
+            let end = self.ready_end(idx + 1);
+            self.published.store(end, Ordering::Release);
+        } else {
+            self.wait_until_published(idx);
         }
-        // `Release` store synchronises with the `Acquire` load in
-        // readers (`count`, `as_slice`, `get`) so the value written
-        // above is visible to any reader that observes `idx + 1`.
-        self.published.store(idx + 1, Ordering::Release);
 
         Some(idx)
     }
 
+    /// Returns the exclusive upper bound of the contiguous ready range
+    /// beginning at `idx`, limited by the allocated capacity.
+    #[inline]
+    fn ready_end(&self, mut idx: usize) -> usize {
+        // The `Acquire` load synchronises with the `Release` store in
+        // `mark`, establishing visibility of the initialised value.
+        // The capacity bound also ensures that `idx + 1` cannot overflow.
+        while idx < self.slots.len()
+            && self.marks.0[idx % MARKS].load(Ordering::Acquire) == idx + 1
+        {
+            idx += 1;
+        }
+        idx
+    }
+
+    /// Marks an initialised slot `idx` as ready for publication.
+    ///
+    /// `published` is a previously observed publication boundary that must
+    /// not exceed `idx`.
+    ///
+    /// Returns `false` without modifying the readiness entry if the distance
+    /// from `published` is greater than or equal to `MARKS`, as the entry may
+    /// still be associated with an earlier unpublished slot.
+    #[inline]
+    fn mark(&self, idx: usize, published: usize) -> bool {
+        if idx - published >= MARKS {
+            return false;
+        }
+        self.marks.0[idx % MARKS].store(idx + 1, Ordering::Release);
+        true
+    }
+
+    /// Publishes the marked slot `next` and all subsequent contiguous ready
+    /// slots in a single atomic operation.
+    ///
+    /// Publication is skipped if another writer has already advanced the
+    /// publication boundary beyond `next`.
+    #[inline]
+    fn publish_marked(&self, next: usize) {
+        let end = self.ready_end(next + 1);
+        // A failed exchange indicates that another writer has advanced the
+        // publication boundary. On success, `Release` ordering establishes
+        // visibility of the newly published values. Callers obtain `next`
+        // through an `Acquire` load of `published`, preserving visibility
+        // of all previously published values.
+        let _ = self.published.compare_exchange(
+            next,
+            end,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Waits for the initialised slot `idx` to be published, attempting
+    /// publication directly when the slot is next in sequence.
+    ///
+    /// Uses a bounded spin-wait before transitioning to extended backoff.
+    fn wait_until_published(&self, idx: usize) {
+        let mut marked = false;
+        for _ in 0..SPINS {
+            if self.check_published(idx, &mut marked, false) {
+                return;
+            }
+            spin_loop();
+        }
+        self.wait_longer(idx, marked);
+    }
+
+    /// Performs a single publication check for slot `idx`.
+    ///
+    /// Returns `true` once the slot has been published. Otherwise, attempts
+    /// to mark the slot when it falls within the readiness window and
+    /// publish it when it is next in sequence.
+    ///
+    /// When `help` is enabled, the writer also attempts to publish contiguous
+    /// ready slots belonging to other writers.
+    #[inline]
+    fn check_published(&self, idx: usize, marked: &mut bool, help: bool) -> bool {
+        let next = self.published.load(Ordering::Acquire);
+        if next > idx {
+            return true;
+        }
+        if !*marked {
+            *marked = self.mark(idx, next);
+        }
+        // When `next == idx`, the distance from the publication boundary
+        // is zero, guaranteeing that readiness marking succeeds.
+        if next == idx || (help && self.ready_end(next) > next) {
+            self.publish_marked(next);
+            return self.published.load(Ordering::Acquire) > idx;
+        }
+        false
+    }
+
+    /// Applies progressive backoff after the initial spin-wait phase.
+    ///
+    /// Yielding execution allows preempted writers an opportunity to resume,
+    /// particularly under thread oversubscription. Cooperative publication
+    /// allows other writers to advance the publication boundary independently
+    /// of the original writer of a marked slot.
+    ///
+    /// Sleeping writers observe publication on their next check rather than
+    /// through explicit wake-up notifications. Publication of marked slots
+    /// does not depend on their original writers remaining scheduled.
+    #[cold]
+    fn wait_longer(&self, idx: usize, mut marked: bool) {
+        for _ in 0..YIELDS {
+            if self.check_published(idx, &mut marked, true) {
+                return;
+            }
+            yield_now();
+        }
+        let mut pause = SHORTEST_SLEEP;
+        while !self.check_published(idx, &mut marked, true) {
+            if cfg!(target_family = "wasm") {
+                // Browser main threads do not support blocking sleep.
+                spin_loop();
+                continue;
+            }
+            sleep(pause);
+            // Maintain short polling intervals until the slot is marked,
+            // as publication still depends on its original writer.
+            // Apply bounded exponential backoff once cooperative
+            // publication becomes possible.
+            if marked {
+                pause = (pause * 2).min(LONGEST_SLEEP);
+            }
+        }
+    }
+    
     /// Returns the published prefix as a contiguous slice. Lock-free.
     /// The slice covers all slots committed at the moment of the call;
     /// commits happening concurrently with this call may publish new
@@ -202,9 +466,9 @@ impl<T> AppendOnlyVec<T> {
     pub fn as_slice(&self) -> &[T] {
         let len = self.published.load(Ordering::Acquire);
         // SAFETY: slots [0, len) are fully initialised and published
-        // - their writers `Release`-stored the published counter to
-        // values >= len + 1 after writing the value. The `Acquire`
-        // load above synchronises with those stores.
+        // - `len` was `Release`-stored in the published counter after all
+        // of their values were written. The `Acquire` load above
+        // synchronises with that store. See the module documentation.
         // `UnsafeCell<MaybeUninit<T>>` has the same layout as `T`, so
         // casting the base pointer is sound.
         unsafe { std::slice::from_raw_parts(self.slots.as_ptr() as *const T, len) }
@@ -307,7 +571,7 @@ impl<T> Drop for AppendOnlyVec<T> {
                 (*self.slots[i].get()).assume_init_drop();
             }
         }
-        // `Box<[UnsafeCell<MaybeUninit<T>>]>` drops the cells; their
+        // `Vec64<UnsafeCell<MaybeUninit<T>>>` drops the cells; their
         // contents are `MaybeUninit` (no Drop), so nothing more to do.
     }
 }
@@ -337,7 +601,9 @@ impl<'a, T> Iterator for Iter<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::collections::HashSet;
+    use std::panic::catch_unwind;
+    use std::sync::{Arc, Barrier};
     use std::thread;
 
     #[test]
@@ -517,5 +783,216 @@ mod tests {
             r.join().unwrap();
         }
         assert_eq!(v.count(), 8_000);
+    }
+
+    /// Threads and pushes for each, where Miri runs a smaller test.
+    fn size(threads: usize, each: usize) -> (usize, usize) {
+        if cfg!(miri) { (threads.min(4), each.min(6)) } else { (threads, each) }
+    }
+
+    /// Pushes from many threads, up to more than there are marks. Each value is
+    /// readable when its `push` returns, while a reader checks that the readable
+    /// part is complete, only grows, and does not move.
+    #[test]
+    fn pushed_values_are_readable_at_once() {
+        for (threads, each) in [size(2, 5_000), size(8, 2_000), size(3 * MARKS, 50)] {
+            let v = AppendOnlyVec::<String>::with_capacity(threads * each);
+            let start = Barrier::new(threads);
+            thread::scope(|scope| {
+                for t in 0..threads {
+                    let (v, start) = (&v, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut last = None;
+                        for i in 0..each {
+                            let value = format!("thread {t} value {i}");
+                            let idx = v.push(value.clone()).expect("the capacity is sufficient");
+                            assert_eq!(v.get(idx), Some(&value));
+                            assert_eq!(v.as_slice()[idx], value);
+                            assert!(last < Some(idx), "a thread's values are in order");
+                            last = Some(idx);
+                        }
+                    });
+                }
+                scope.spawn(|| {
+                    let first = v.as_slice().as_ptr();
+                    let mut checked = 0;
+                    while checked < threads * each {
+                        let slice = v.as_slice();
+                        assert!(slice.len() >= checked, "published prefix shrank");
+                        assert_eq!(slice.as_ptr(), first);
+                        assert!(slice[checked..].iter().all(|s| s.starts_with("thread ")));
+                        checked = slice.len();
+                        thread::yield_now();
+                    }
+                });
+            });
+            assert_eq!(v.count(), threads * each);
+            let distinct: HashSet<&String> = v.as_slice().iter().collect();
+            assert_eq!(distinct.len(), threads * each);
+        }
+    }
+
+    /// Threads compete for the last slots many times. The capacity is filled
+    /// exactly, and every other push returns `None`.
+    #[test]
+    fn full_store_rejects_every_other_push() {
+        let rounds = if cfg!(miri) { 2 } else { 200 };
+        let (threads, each) = size(16, 8);
+        for round in 0..rounds {
+            let cap = round % (threads * each + 1);
+            let v = AppendOnlyVec::<Box<usize>>::with_capacity(cap);
+            let start = Barrier::new(threads);
+            let accepted: usize = thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let (v, start) = (&v, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            (0..each).filter(|i| v.push(Box::new(t * each + i)).is_some()).count()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            assert_eq!((accepted, v.count()), (cap, cap));
+            assert!(v.push(Box::new(0)).is_none());
+            let distinct: HashSet<usize> = v.iter().map(|(_, x)| **x).collect();
+            assert_eq!(distinct.len(), cap);
+        }
+    }
+
+    /// Claims the next slot and writes its value, as `push` does before it
+    /// commits. The writer is then paused, or never runs again.
+    fn claim_and_write(v: &AppendOnlyVec<String>, value: &str) -> usize {
+        let idx = v.reserved.0.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: no other thread claims this index, and the slot is not
+        // readable yet.
+        unsafe { (*v.slots[idx].get()).write(value.to_string()) };
+        idx
+    }
+
+    /// A writer that stops after marking its slot does not hold up others.
+    #[test]
+    fn marked_slots_are_committed_by_other_writers() {
+        let v = AppendOnlyVec::<String>::with_capacity(8);
+        for value in ["a", "b"] {
+            let idx = claim_and_write(&v, value);
+            assert!(v.mark(idx, 0));
+        }
+        assert_eq!(v.count(), 0);
+        thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(v.push("c".to_string()), Some(2)));
+        });
+        assert_eq!(v.as_slice(), &["a", "b", "c"]);
+        assert_eq!(v.push("d".to_string()), Some(3));
+    }
+
+    /// Later writers wait for a slot that is claimed but not ready, and nothing
+    /// after it is readable. They all finish once it is.
+    #[test]
+    fn later_writers_wait_for_an_unready_slot() {
+        let v = AppendOnlyVec::<String>::with_capacity(2 * MARKS);
+        // More writers than there are marks, where the test runs without Miri.
+        let writers = if cfg!(miri) { 3 } else { MARKS + 10 };
+        let paused = claim_and_write(&v, "first");
+        thread::scope(|scope| {
+            let handles: Vec<_> =
+                (0..writers).map(|i| scope.spawn({ let v = &v; move || v.push(i.to_string()) })).collect();
+            while v.reserved.0.load(Ordering::Relaxed) <= writers {
+                thread::yield_now();
+            }
+            sleep(Duration::from_millis(20));
+            assert!(handles.iter().all(|h| !h.is_finished()));
+            assert!(v.is_empty());
+
+            v.wait_until_published(paused);
+            assert_eq!(v[0], "first");
+            for handle in handles {
+                assert!(handle.join().unwrap().is_some());
+            }
+        });
+        assert_eq!(v.count(), writers + 1);
+    }
+
+    /// Slots that share an entry are never marked at the same time.
+    #[test]
+    fn slots_are_marked_within_reach_of_the_published_ones() {
+        let v = AppendOnlyVec::<u8>::with_capacity(3 * MARKS);
+        assert!(!v.mark(MARKS, 0));
+        assert_eq!(v.ready_end(MARKS), MARKS);
+        assert!(v.mark(MARKS - 1, 0));
+        assert!(v.mark(MARKS, 1));
+        assert!(!v.mark(MARKS + 5, 5));
+        assert_eq!(v.ready_end(MARKS - 1), MARKS + 1);
+        // The entry of slot `MARKS` does not count for slot 0, nor for the slot
+        // that uses it next.
+        assert_eq!(v.ready_end(0), 0);
+        assert_eq!(v.ready_end(2 * MARKS), 2 * MARKS);
+    }
+
+    /// Threads keep pushing to a store that is full. Its count of claims stays
+    /// close to the capacity, however often they try.
+    #[test]
+    fn pushes_to_a_full_store_do_not_add_up() {
+        let (threads, each) = size(32, 20_000);
+        for cap in [0, 1, 100] {
+            let v = AppendOnlyVec::<String>::with_capacity(cap);
+            let start = Barrier::new(threads);
+            thread::scope(|scope| {
+                for t in 0..threads {
+                    let (v, start) = (&v, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        for i in 0..each {
+                            if let Some(idx) = v.push(format!("thread {t} value {i}")) {
+                                assert!(idx < cap);
+                            }
+                            assert_eq!(v.capacity(), cap);
+                            assert!(v.count() <= cap);
+                        }
+                    });
+                }
+            });
+            assert_eq!(v.capacity(), cap);
+            assert_eq!(v.count(), cap.min(threads * each));
+            assert!(v.reserved.0.load(Ordering::Relaxed) <= cap + threads);
+            assert!(v.iter().all(|(_, s)| s.starts_with("thread ")));
+        }
+    }
+
+    /// The largest capacity leaves room for claims that find the store full.
+    #[test]
+    fn zero_sized_values_can_use_the_largest_capacity() {
+        let max = isize::MAX as usize;
+        assert!(catch_unwind(|| AppendOnlyVec::<()>::with_capacity(max + 1)).is_err());
+        let v = AppendOnlyVec::<()>::with_capacity(max);
+        v.reserved.0.store(max - 2, Ordering::Relaxed);
+        v.published.store(max - 2, Ordering::Relaxed);
+        assert_eq!(v.push(()), Some(max - 2));
+        assert_eq!(v.push(()), Some(max - 1));
+        assert_eq!(v.push(()), None);
+        assert_eq!(v.push(()), None);
+        assert_eq!(v.count(), max);
+        // Dropping would visit every element.
+        std::mem::forget(v);
+    }
+
+
+    /// Adds with several times more threads than cores.
+    #[test]
+    fn more_threads_than_cores_finish() {
+        let cores = thread::available_parallelism().map_or(4, |n| n.get());
+        let (threads, each) = size(cores * 4, 500);
+        let v = AppendOnlyVec::<usize>::with_capacity(threads * each);
+        thread::scope(|scope| {
+            for t in 0..threads {
+                let v = &v;
+                scope.spawn(move || (0..each).for_each(|i| assert!(v.push(t * each + i).is_some())));
+            }
+        });
+        let mut values = v.as_slice().to_vec();
+        values.sort_unstable();
+        assert!(values.iter().enumerate().all(|(i, &x)| i == x));
     }
 }
