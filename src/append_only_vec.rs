@@ -1,4 +1,4 @@
-// Copyright 2026 Peter Garfield Bower
+// Copyright 2026-2027 Peter G. Bower
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,99 +12,131 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! # **AppendOnlyVec** - *Contiguous concurrent append-only Vec*
+//! # AppendOnlyVec — Contiguous, concurrent, append-only vector
 //!
-//! Storage is a single contiguous allocation sized at construction.
-//! The buffer is never reallocated, so element addresses remain stable
-//! for the vector's lifetime. `Dictionary` can therefore hand out `&str`
-//! borrows tied to `&self` against the published prefix without any
-//! reader-side lock or guard.
+//! Storage consists of a single contiguous allocation with a fixed capacity
+//! established at construction. The backing buffer is never reallocated,
+//! ensuring stable element addresses throughout the vector's lifetime.
+//! This allows `Dictionary` to return `&str` references with lifetimes tied
+//! to `&self` over the published region without reader-side synchronisation
+//! guards or locks.
 //!
 //! ## Concurrency model
-//! - **Reads**: wait-free. `as_slice`, `get`, and `iter` observe the
-//!   published prefix `[0, published)` using an `Acquire` load of the
-//!   publish counter, then read from the contiguous buffer.
-//!   Readers never inspect reserved-but-unpublished slots.
 //!
-//! - **Writes**: concurrent, with a lock-free reservation phase and an
-//!   ordered, blocking publication phase. A writer first claims a slot
-//!   by adding one to `reserved` if the store has room,
-//!   then writes the value into that exclusively-owned slot. To preserve
-//!   a contiguous readable prefix, slots are published in reservation
-//!   order. `push` returns once its slot is published.
+//! - **Reads:** Wait-free. `as_slice`, `get` and `iter` establish a
+//!   snapshot of the published range `[0, published)` through an `Acquire`
+//!   load of the publication counter. Readers access the contiguous buffer
+//!   directly and never observe reserved but unpublished slots.
 //!
-//! No mutex is taken on the read or write path. However, `push` as a
-//! whole is not lock-free: if a writer is paused after reserving a slot
-//! but before marking it as ready, later writers must wait for that
-//! predecessor.
+//! - **Writes:** Concurrent, comprising a lock-free reservation phase and
+//!   an ordered, blocking publication phase. Each writer atomically
+//!   increments `reserved`, subject to capacity checks, to obtain an
+//!   exclusive slot in which to initialise its value. Slots are published
+//!   in reservation order to maintain a contiguous, fully initialised
+//!   readable region. `push` returns once its slot has been published.
 //!
-//! ## Publishing in groups
-//! Writers that are not next mark their slot as ready, and wait. The
-//! writer of the next slot then publishes its own slot and every ready slot
-//! after it with one store, which releases all of their writers at once.
+//! Neither the read nor the write path acquires a mutex. However, `push`
+//! is not strictly lock-free: a writer suspended between reservation and
+//! readiness marking may prevent subsequent writers from completing
+//! publication until that slot becomes ready.
 //!
-//! Any waiting writer can also publish the next slots if they are ready. This
-//! matters when there are more threads than cores, because the writer of the
-//! next slot may not be running. Writers that wait for long yield their core,
-//! and then sleep between checks.
+//! ## Batched publication
 //!
-//! `marks` contains one entry for `MARKS` slots in turn. Entry `i % MARKS` is
-//! `i + 1` when slot `i` is ready.
+//! Writers whose slots are not next in publication order mark their slots as ready
+//! and wait. The writer of the next slot publishes its own slot and all subsequent
+//! contiguous ready slots in a single atomic store, releasing the corresponding
+//! waiting writers.
 //!
-//! ### Why the readable part is complete and in order
-//! 1. **Each slot has one writer.** Every claim adds one to `reserved`, and no two
-//!    claims return the same index.
-//! 2. **A mark means that its slot is written.** Marks are stored after the
-//!    value, and `i + 1` differs for every slot. An entry that still refers to
-//!    another slot is therefore never mistaken for this one. Zero, the initial
-//!    value, refers to no slot.
-//! 3. **A mark stays until its slot is published.** Two slots with the same entry
-//!    are at least `MARKS` apart, and slot `i` is only marked while
-//!    `i - published < MARKS`. Earlier slots with that entry are published by then.
-//! 4. **Only two operations change `published`.** Both start at the next slot `p`,
-//!    and end at the first slot after it that is not ready. No slot is skipped,
-//!    because each one in between was written by the publishing thread or has a
-//!    mark that it read.
-//!    - The writer of slot `p` uses a store if it has not marked the slot. No
-//!      other thread can publish `p` without a mark, and `published` cannot change
-//!      until the store.
-//!    - If slot `p` is marked, several threads may try to publish it. They use a
-//!      `compare_exchange` from `p`, which succeeds for one of them.
+//! Waiting writers can also publish contiguous ready slots. This ensures progress
+//! under thread oversubscription, where the writer of the next slot may not be
+//! scheduled. During extended waits, writers yield execution before sleeping
+//! between subsequent checks.
 //!
-//!    `published` therefore only increases, and no slot is published twice.
+//! `marks` is a circular array of `MARKS` readiness entries. Entry `i % MARKS`
+//! contains `i + 1` when slot `i` is ready for publication.
 //!
-//! ### Why readers see every value
-//! Writing a value happens before its slot is published. The publishing thread
-//! wrote the value itself, or read the slot's mark with `Acquire`, which pairs
-//! with the `Release` store that follows the value. It also read `p` from
-//! `published` with `Acquire`, and `p` was stored once, by the thread that
-//! published the slots before it. Their values therefore happen before this
-//! point as well. The new count is stored with `Release`. An `Acquire` load that
-//! returns it, or a later one, sees the values of every slot below it.
+//! ### Publication invariants
 //!
-//! None of this depends on the width of `usize`. Slot indices stay below the
-//! capacity, which is limited to `isize::MAX`. `reserved` can pass it by the
-//! number of writers, and none of the counts can wrap on 32-bit targets.
+//! 1. **Exclusive slot ownership.** Each reservation increments `reserved`,
+//!    ensuring that every writer receives a unique slot index.
 //!
-//! ### Writers that do not finish
-//! No code that can panic runs between claiming a slot and marking or publishing
-//! it. If a thread is terminated in between, for example by the operating system,
-//! later calls to `push` wait for its slot, without occupying a core. A thread
-//! that is terminated after marking its slot holds up nobody, as other writers
-//! publish it.
+//! 2. **Readiness implies initialisation.** A readiness mark is stored only after
+//!    the corresponding value has been written. Encoding the slot index as
+//!    `i + 1` distinguishes it from previous uses of the same entry and reserves
+//!    zero as the initial, unmarked state.
+//!
+//! 3. **Readiness marks remain valid until publication.** Slots sharing a
+//!    readiness entry are separated by at least `MARKS` positions. A writer may
+//!    only mark slot `i` while `i - published < MARKS`, ensuring that any
+//!    previous slot associated with the entry has already been published.
+//!
+//! 4. **Publication is contiguous and monotonic.** Only two operations advance
+//!    `published`. Both begin at the current publication boundary `p` and
+//!    terminate at the first slot that is not ready. Every slot in the published
+//!    range has either been initialised by the publishing thread or verified
+//!    through its readiness mark.
+//!
+//!    - The writer of slot `p` uses an atomic store if it has not marked its
+//!      slot. Without a readiness mark, no other thread can publish `p`, so
+//!      the publication boundary remains unchanged until the store.
+//!    - If slot `p` has been marked, multiple writers may attempt publication.
+//!      They use `compare_exchange` with `p` as the expected value, ensuring
+//!      that only one succeeds.
+//!
+//!    Consequently, `published` advances monotonically, without gaps or
+//!    duplicate publication.
+//!
+//! ### Memory ordering
+//!
+//! Initialisation of each value happens before its publication. The publishing
+//! thread either initialised the value directly or observed its readiness mark
+//! through an `Acquire` load, synchronising with the `Release` store performed
+//! after initialisation.
+//!
+//! The publishing thread also observes the preceding publication boundary
+//! through an `Acquire` load of `published`. This establishes a transitive
+//! happens-before relationship with the initialisation of all previously
+//! published values.
+//!
+//! The updated publication boundary is stored with `Release` ordering.
+//! Readers observing this boundary, or a subsequent boundary, through an
+//! `Acquire` load are therefore guaranteed to observe all initialised values
+//! within the published range.
+//!
+//! These guarantees are independent of the width of `usize`. Slot indices
+//! remain below the capacity, which is bounded by `isize::MAX`. Although
+//! `reserved` may exceed capacity by the number of concurrent writers, the
+//! counters cannot overflow on 32-bit targets.
+//!
+//! ### Interrupted writers
+//!
+//! No potentially panicking operations occur between slot reservation and
+//! marking or publication.
+//!
+//! If a thread is externally terminated during this interval, subsequent
+//! calls to `push` wait for the missing slot, yielding and sleeping rather
+//! than continuously spinning.
+//!
+//! Once a readiness mark has been stored, publication is no longer dependent
+//! on the original writer. Other writers can publish the slot, allowing
+//! concurrent append operations to continue.
 //!
 //! ## Capacity
-//! Capacity is fixed at construction. `push` returns `None` once the
-//! pre-allocated cap is reached. A writer first checks that `reserved` is below
-//! the capacity, and then adds one to it. If others claimed the last slots in
-//! between, its index is not below the capacity, and it returns `None` as well.
-//! The configured capacity is therefore honoured exactly, including under heavy
-//! multi-writer contention.
 //!
-//! `reserved` can pass the capacity, by at most one for each of these writers.
-//! Their next push sees the full store in the first check, which keeps
-//! repeated pushes from adding up. No slot is leaked, because the indices
-//! from the capacity upwards refer to none.
+//! Capacity is fixed at construction. `push` returns `None` once the
+//! pre-allocated capacity is exhausted.
+//!
+//! Each writer checks `reserved` against the capacity before atomically
+//! incrementing it to obtain a slot index. If concurrent writers exhaust
+//! the remaining capacity between these operations, any reservation outside
+//! the allocated range is rejected. The configured capacity is therefore
+//! strictly enforced, even under heavy multi-writer contention.
+//!
+//! `reserved` may exceed capacity by at most one increment per writer that
+//! passed the initial capacity check before exhaustion. Subsequent calls
+//! detect exhaustion during the initial check, preventing further increments.
+//! No allocated slots are lost, as out-of-range indices do not correspond
+//! to valid storage locations.
 
 use std::cell::UnsafeCell;
 use std::hint::spin_loop;
