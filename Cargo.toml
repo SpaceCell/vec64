@@ -1,6 +1,6 @@
 [package]
 name = "vec64"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.100"
 description = "Fast C-ABI compatible Rust vector with a guaranteed minimum 64-byte SIMD alignment."
