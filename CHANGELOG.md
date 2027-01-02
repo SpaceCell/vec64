@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.6.2] - 2027-01-02
+
+### Added
+- `AppendOnlyVec::new_at` constructs a vector where `push` starts at a given index. The slots below it can be written separately through `AppendOnlyVec::slots_ptr`, for example while other threads push.
+
 ## [0.6.1] - 2027-01-01
 
 ### Changed

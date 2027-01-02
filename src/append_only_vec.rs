@@ -245,6 +245,26 @@ impl<T> AppendOnlyVec<T> {
         }
     }
 
+    /// Construct a vector with capacity for `cap` elements, where `push` starts at
+    /// index `start`.
+    ///
+    /// # Safety
+    /// The slots below `start` are uninitialised. They must be written through
+    /// `slots_ptr` before anything reads them, which includes `as_slice`, `iter`, `get`
+    /// for these indices, and dropping the vector when `T` needs to be dropped.
+    pub unsafe fn new_at(cap: usize, start: usize) -> Self {
+        assert!(start <= cap, "start exceeds the capacity");
+        let mut v = Self::with_capacity(cap);
+        *v.reserved.0.get_mut() = start;
+        *v.published.get_mut() = start;
+        v
+    }
+
+    /// Returns a pointer to the first slot.
+    pub fn slots_ptr(&self) -> *mut T {
+        self.slots.as_ptr() as *mut T
+    }
+
     /// Total slot capacity set at construction.
     #[inline]
     pub fn capacity(&self) -> usize {
@@ -783,6 +803,81 @@ mod tests {
             r.join().unwrap();
         }
         assert_eq!(v.count(), 8_000);
+    }
+
+    /// The first slots are written after later ones were pushed.
+    #[test]
+    fn new_at_pushes_from_the_start_index() {
+        // SAFETY: the slots below 2 are written before they are read.
+        let v = unsafe { AppendOnlyVec::<String>::new_at(4, 2) };
+        assert_eq!((v.capacity(), v.count()), (4, 2));
+        assert_eq!(v.push("c".to_string()), Some(2));
+        assert_eq!(v.get(2).map(String::as_str), Some("c"));
+        for (i, value) in ["a", "b"].into_iter().enumerate() {
+            // SAFETY: the slot is allocated, and nothing else uses it yet.
+            unsafe { v.slots_ptr().add(i).write(value.to_string()) };
+        }
+        assert_eq!(v.push("d".to_string()), Some(3));
+        assert_eq!(v.push("e".to_string()), None);
+        assert_eq!(v.as_slice(), &["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn new_at_accepts_every_start_within_the_capacity() {
+        // SAFETY: integers don't need to be dropped, and the slots below the start are
+        // not read.
+        unsafe {
+            let v = AppendOnlyVec::<u32>::new_at(3, 3);
+            assert_eq!(v.push(1), None);
+            let v = AppendOnlyVec::<u32>::new_at(3, 0);
+            assert_eq!(v.push(1), Some(0));
+            assert_eq!(v.as_slice(), &[1]);
+            assert!(catch_unwind(|| AppendOnlyVec::<u32>::new_at(3, 4)).is_err());
+        }
+    }
+
+    /// Values are freed once, in the slots that were written by pointer and the others.
+    #[test]
+    fn new_at_drops_every_value() {
+        let canary = Arc::new(());
+        {
+            // SAFETY: the slot below 1 is written before the vector is dropped.
+            let v = unsafe { AppendOnlyVec::<Arc<()>>::new_at(3, 1) };
+            v.push(canary.clone());
+            // SAFETY: the slot is allocated, and nothing else uses it yet.
+            unsafe { v.slots_ptr().write(canary.clone()) };
+            assert_eq!(Arc::strong_count(&canary), 3);
+        }
+        assert_eq!(Arc::strong_count(&canary), 1);
+    }
+
+    /// Threads push and read later slots while the first ones are written.
+    #[test]
+    fn first_slots_are_written_while_other_threads_push() {
+        let (threads, each) = size(8, 2_000);
+        let first = threads * each;
+        // SAFETY: the slots below `first` are not read until the threads have finished.
+        let v = unsafe { AppendOnlyVec::<String>::new_at(2 * first, first) };
+        thread::scope(|scope| {
+            for t in 0..threads {
+                let v = &v;
+                scope.spawn(move || {
+                    for i in 0..each {
+                        let value = format!("thread {t} value {i}");
+                        let idx = v.push(value.clone()).expect("the capacity is sufficient");
+                        assert!(idx >= first);
+                        assert_eq!(v.get(idx), Some(&value));
+                    }
+                });
+            }
+            for i in 0..first {
+                // SAFETY: the slot is allocated, and no other thread uses it.
+                unsafe { v.slots_ptr().add(i).write(format!("first {i}")) };
+            }
+        });
+        assert_eq!(v.count(), 2 * first);
+        assert!(v.as_slice()[..first].iter().enumerate().all(|(i, s)| *s == format!("first {i}")));
+        assert!(v.as_slice()[first..].iter().all(|s| s.starts_with("thread ")));
     }
 
     /// Threads and pushes for each, where Miri runs a smaller test.

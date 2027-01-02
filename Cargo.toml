@@ -1,11 +1,21 @@
 [package]
 name = "vec64"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.100"
 description = "Fast C-ABI compatible Rust vector with a guaranteed minimum 64-byte SIMD alignment."
 license = "Apache-2.0"
 repository = "https://github.com/SpaceCell/vec64"
+homepage = "https://www.spacecell.com"
+authors = ['Peter G. Bower']
+keywords = [
+    "zero-copy",
+    "64-byte",
+    "simd",
+    "vec",
+    "mmap",
+]
+categories = ["data-structures", "algorithms", "memory-management"]
 
 [dependencies]
 rayon = { version = "1.11.0", optional = true }
